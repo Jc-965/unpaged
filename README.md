@@ -55,9 +55,11 @@ reader/
 │
 ├── e2e/                        Playwright suites: scrolling, restoration, typography, panels, library
 ├── fixtures/                   EPUB test books (ignored by git, see Testing)
-├── functions/api/              Cloudflare Pages Functions: the sync API (see docs/deploy.md)
-│   ├── [[path]].ts             Entry point
+├── functions/api/              The sync API (see docs/deploy.md)
+│   ├── [[path]].ts             Pages Functions entry point
 │   └── _lib/                   Access JWT verification, KV routes, tests
+├── worker/index.ts             Worker entry point: the API plus static assets
+├── wrangler.jsonc              Worker configuration, KV binding, Access variables
 ├── scripts/
 │   └── make-fixture.mjs        Generates a synthetic EPUB with hundreds of chapters
 │
@@ -268,10 +270,12 @@ reader: any static host that serves `index.html` for `/read/*` paths and uses
 HTTPS will do.
 
 For a private site that syncs books and progress between a phone and a Mac,
-the repository also contains a small API in `functions/` for Cloudflare
-Pages Functions, storing everything in Workers KV behind Cloudflare Access.
-[docs/deploy.md](docs/deploy.md) walks through the setup. When the API is
-present the library header reads "synced as you@example.com"; otherwise it
+the repository also contains a small sync API that stores everything in
+Workers KV behind Cloudflare Access. `worker/index.ts` and `wrangler.jsonc`
+deploy it as a Cloudflare Worker with the built app as static assets, and
+`functions/api/` exposes the same API as Pages Functions for a Pages project.
+[docs/deploy.md](docs/deploy.md) describes the live deployment. When the API
+is present the library header reads "synced as you@example.com"; otherwise it
 reads "stored in this browser only".
 
 Safari deletes script-writable storage for sites not visited in seven days of
