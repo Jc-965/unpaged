@@ -1,41 +1,43 @@
 # Deploying a private, synced copy
 
-This guide publishes the reader as a website that only one person can open,
-on a phone and a Mac, with books and reading progress kept in sync between
-them. It uses a private GitHub repository for the code and Cloudflare for
-hosting, login, and storage. Everything below fits inside the free tiers.
+This guide describes how the reader is published as a website that only one
+person can open, on a phone and a Mac, with books and reading progress kept
+in sync between them. The code is in a private GitHub repository and the site
+runs on Cloudflare as a Worker with static assets, behind Cloudflare Access,
+with Workers KV as storage. Everything fits inside the free tiers.
 
 ## 1. How the pieces fit
 
 ```
 Phone or Mac browser
-        │  https://reader-xxx.pages.dev
+        │  https://reader.example.workers.dev
         ▼
-Cloudflare Access          Asks for your email, sends a one-time code,
-        │                  refuses everyone else. Sets a signed cookie.
+Cloudflare Access          Asks who you are, refuses everyone else,
+        │                  and sets a signed cookie for the session.
         ▼
-Cloudflare Pages           Serves the built app (dist/).
-        │  /api/*
-        ▼
-Pages Functions            functions/api/[[path]].ts. Verifies the Access
+Cloudflare Worker          wrangler.jsonc: worker/index.ts plus dist/ as
+        │                  static assets. Built and deployed from GitHub
+        │                  on every push to main (Workers Builds).
+        ├─ /api/*          functions/api/_lib/router.ts verifies the Access
         │                  cookie's signature, then reads and writes KV.
+        └─ everything else dist/, with index.html for /read/* paths.
         ▼
-Workers KV                 One namespace, bound as BOOKS. Holds each EPUB,
-                           its metadata and cover, progress, bookmarks,
-                           and settings.
+Workers KV                 Namespace reader-books, bound as BOOKS. Holds
+                           each EPUB, its metadata and cover, progress,
+                           bookmarks, and settings.
 ```
 
 The app works without the API (it then says "stored in this browser only").
-When the API answers, imports upload the book, every save of progress is
-pushed at most once every 30 seconds and immediately when the page hides, and
-opening the library pulls books and progress from the other device. A book
-imported on the Mac appears on the phone and downloads when first opened.
+When the API answers, imports upload the book, progress is pushed at most
+once every 30 seconds and immediately when the page hides, and opening the
+library pulls books and progress from the other device. A book imported on
+the Mac appears on the phone and downloads when first opened.
 
 ## 2. The private GitHub repository
 
 The code is at https://github.com/Jc-965/reader, visibility private. Only the
 code is there: the EPUB files in `fixtures/` and everything stored in the
-browser stay off GitHub. To push later changes:
+browser stay off GitHub. Every push to `main` builds and deploys the Worker.
 
 ```
 git add -A
@@ -43,73 +45,59 @@ git commit -m "Describe the change"
 git push
 ```
 
-## 3. Create the Cloudflare Pages project
+## 3. The Worker
 
-1. Sign up or sign in at https://dash.cloudflare.com. No domain is needed.
-2. Go to Workers & Pages, then Create, then Pages, then Connect to Git.
-3. Authorise the Cloudflare GitHub app for the `reader` repository and pick it.
-4. Build settings:
+Workers & Pages, then `reader`. The Settings tab holds the Git connection:
 
-   | Field | Value |
-   |---|---|
-   | Framework preset | None |
-   | Build command | `pnpm build` |
-   | Build output directory | `dist` |
-   | Environment variable `NODE_VERSION` | `22` |
+| Field | Value |
+|---|---|
+| Git repository | `Jc-965/reader`, production branch `main` |
+| Build command | `pnpm run build` |
+| Deploy command | `npx wrangler deploy` |
+| Root directory | `/` |
 
-5. Save and Deploy. The first build takes about a minute and ends with a URL
-   like `https://reader-abc.pages.dev`. The site is public at this moment and
-   has no sync yet. The next two sections fix both.
+`wrangler.jsonc` in the repository is the source of truth for the Worker:
+the entry file, the assets directory, the KV binding, and the three Access
+variables. The dashboard shows bindings and variables as read-only for a
+Worker deployed this way, so edit the file and push.
 
-## 4. Lock the site to your email with Cloudflare Access
+## 4. Cloudflare Access
 
-1. In the Pages project, open Settings, then General, and find
-   "Access policy". Click Enable. Cloudflare creates a Zero Trust
-   organisation on the free plan if you have none, and an Access application
-   that covers `*.reader-abc.pages.dev` and `reader-abc.pages.dev`.
-2. Click Manage policies (or open Zero Trust, then Access, then
-   Applications, and find the application named after the project).
-3. Edit the policy so that the Include rule is "Emails" with your address,
-   and remove any broader rule. Save.
-4. On the application's Overview tab copy the "Application Audience (AUD)
-   Tag". Also note your team domain: it is the first part of
-   `https://<team>.cloudflareaccess.com`, shown under Zero Trust, Settings,
-   Custom Pages.
+The Worker's Access tab shows "Worker Access: All traffic" with "Require
+login on every URL: production and previews". The linked Access application
+is managed under Zero Trust, Access controls, Applications. Its policy must
+include only you. The reliable rule is Include, Emails, your address. The
+automatic "Cloudflare account members" rule also resolves to you alone as
+long as nobody else is invited to the Cloudflare account.
 
-Opening the site now shows a Cloudflare login page. Enter your email, type
-the code it sends, and the reader loads. The cookie lasts 24 hours by default;
-the session duration can be raised to 1 month in the application settings so
-the phone rarely asks again.
+The Access tab also shows the two values the API checks on every request:
 
-## 5. Create the storage and connect it
+| Value | Where it goes |
+|---|---|
+| AUD tag | `ACCESS_AUD` in `wrangler.jsonc` |
+| JWKS address `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` | the `<team>` part is `ACCESS_TEAM_DOMAIN` |
 
-1. Workers & Pages, then KV, then Create a namespace. Name it `reader-books`.
-2. In the Pages project, Settings, then Bindings, add a KV namespace binding
-   with variable name `BOOKS` pointing at `reader-books`. Add it for
-   Production (and Preview if you use preview deployments).
-3. Still under Settings, add these environment variables for Production:
+`ALLOWED_EMAIL` is the address the policy allows. The API refuses every
+request until the first two are set, and it verifies the Access cookie's
+signature against the team's published keys, so even a loosened Access
+policy cannot expose the library to anyone the Worker does not recognise.
 
-   | Variable | Value |
-   |---|---|
-   | `ACCESS_TEAM_DOMAIN` | the `<team>` part of `https://<team>.cloudflareaccess.com` |
-   | `ACCESS_AUD` | the Application Audience tag copied above |
-   | `ALLOWED_EMAIL` | your email address |
+Access sessions last 24 hours by default. The application's settings allow
+up to one month, which keeps the phone from asking for a code every day.
 
-4. Deployments, then Retry deployment (or push any commit) so the new
-   bindings take effect.
+## 5. Storage
 
-The API refuses every request until `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` are
-set, and it checks the signature of the Access cookie on every call, so even a
-misconfigured Access policy cannot expose your books.
+Workers & Pages, then KV. The namespace `reader-books` is bound as `BOOKS`
+through `wrangler.jsonc`. Nothing else is needed.
 
 ## 6. Check it
 
-Open the site on the Mac. The library header should read "synced as
-you@example.com". Import a book and read a few pages. Open the same address
-on the phone, sign in with the emailed code, and the book card appears with
-the same progress. Tap "Continue reading", wait for the one-time download, and
-the same line is on screen. On the phone, use Share, then Add to Home Screen,
-to get a standalone app icon.
+Open the site on the Mac and sign in. The library header should read "synced
+as you@example.com". Import a book and read a few pages. Open the same
+address on the phone, sign in, and the book card appears with the same
+progress. Tap "Continue reading", wait for the one-time download, and the
+same line is on screen. On the phone, use Share, then Add to Home Screen, to
+get a standalone app icon.
 
 ## 7. Limits and costs
 
@@ -119,7 +107,7 @@ to get a standalone app icon.
 | KV value size | 25 MB | a book above this stays on the device that imported it, with a notice |
 | KV writes | 1,000 per day | progress is pushed at most twice a minute while reading |
 | KV reads | 100,000 per day | far beyond personal use |
-| Pages Functions | 100,000 requests per day | far beyond personal use |
+| Worker requests | 100,000 per day | far beyond personal use |
 | Access | 50 users | one is used |
 
 If the library outgrows KV, the file routes in `functions/api/_lib/router.ts`
@@ -128,25 +116,27 @@ client.
 
 ## 8. Deploying from the Mac instead of from GitHub
 
-The Git integration is the simplest path. For a one-off deployment from the
-command line, log in once and run the deploy script:
-
 ```
 pnpm cf:login
 pnpm deploy
 ```
 
-Bindings and variables live in the Pages project settings. The repository
-deliberately has no `wrangler.toml`: with one present, Cloudflare takes
-bindings from the file and makes the dashboard fields read-only.
+`pnpm deploy` builds and runs `wrangler deploy` with the same configuration
+file, so the result is identical to a Git build.
 
-## 9. Running the API locally
+## 9. Running the Worker locally
 
 ```
 pnpm cf:dev
 ```
 
-This builds the app and serves it with the Functions at
-http://localhost:8788 against a local KV emulation, with `DEV_BYPASS=true`
-so no Access login is needed. The ordinary `pnpm dev` server has no API and
-runs in local-only mode.
+This builds the app and serves it with the Worker at http://localhost:8788
+against a local KV emulation, with `DEV_BYPASS=true` so no Access login is
+needed. The ordinary `pnpm dev` server has no API and runs in local-only
+mode.
+
+## 10. Cloudflare Pages
+
+`functions/api/[[path]].ts` makes the same API available as Pages Functions,
+for anyone who prefers a Pages project. The Worker is what this deployment
+uses.
