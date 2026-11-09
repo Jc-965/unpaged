@@ -13,9 +13,9 @@
     "test:e2e": "playwright test",
     "fixture:generate": "node scripts/make-fixture.mjs",
     "icons": "node scripts/make-icons.mjs",
-    "cf:dev": "pnpm build && wrangler pages dev dist --kv BOOKS --binding DEV_BYPASS=true --port 8788",
+    "cf:dev": "pnpm build && wrangler dev --port 8788 --var DEV_BYPASS:true",
     "cf:login": "wrangler login",
-    "deploy": "pnpm build && wrangler pages deploy dist --project-name reader"
+    "deploy": "pnpm build && wrangler deploy"
   },
   "dependencies": {
     "dexie": "^4.4.7",

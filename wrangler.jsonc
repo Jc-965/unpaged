@@ -1,0 +1,22 @@
+{
+  // Cloudflare Worker serving the built app from dist/ and the sync API from worker/index.ts.
+  // Workers Builds runs `pnpm build` and then `npx wrangler deploy` on every push to main.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "reader",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-01-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application"
+  },
+  "observability": { "enabled": true },
+  "kv_namespaces": [
+    { "binding": "BOOKS", "id": "89d28ca4dcda4de99a6f7561825a7336" }
+  ],
+  "vars": {
+    "ACCESS_TEAM_DOMAIN": "your-team",
+    "ACCESS_AUD": "your-access-aud",
+    "ALLOWED_EMAIL": "you@example.com"
+  }
+}
