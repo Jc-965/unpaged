@@ -31,10 +31,11 @@ pushed at most once every 30 seconds and immediately when the page hides, and
 opening the library pulls books and progress from the other device. A book
 imported on the Mac appears on the phone and downloads when first opened.
 
-## 2. Push the code to a private GitHub repository
+## 2. The private GitHub repository
 
-The repository is already initialised and pushed as private. To push later
-changes:
+The code is at https://github.com/Jc-965/reader, visibility private. Only the
+code is there: the EPUB files in `fixtures/` and everything stored in the
+browser stay off GitHub. To push later changes:
 
 ```
 git add -A
