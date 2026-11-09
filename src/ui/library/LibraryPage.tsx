@@ -1,0 +1,202 @@
+import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
+import type { BookRecord, ProgressRecord } from '../../types.ts';
+import { buildReaderUrl } from '../../location/location.ts';
+import { importEpub, listBooks, listProgress, QuotaError, removeBook } from '../../store/library.ts';
+import { navigate } from '../router.ts';
+import { BookCard } from './BookCard.tsx';
+import { pullLibrary, useSyncStatus } from '../../sync/sync.ts';
+import { SyncBadge } from './SyncBadge.tsx';
+
+interface Notice {
+  kind: 'info' | 'error';
+  text: string;
+  /** Book to open from the notice, for duplicate imports. */
+  openId?: string;
+}
+
+export function LibraryPage() {
+  const [books, setBooks] = useState<BookRecord[]>([]);
+  const [progress, setProgress] = useState<Map<string, ProgressRecord>>(new Map());
+  const [loading, setLoading] = useState(true);
+  const [importing, setImporting] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const dragDepth = useRef(0);
+  const sync = useSyncStatus();
+
+  const refresh = useCallback(async () => {
+    const [b, p] = await Promise.all([listBooks(), listProgress()]);
+    setBooks(b);
+    setProgress(p);
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  // Once the sync probe says the API is on, pull books and progress from other devices.
+  useEffect(() => {
+    if (sync.state !== 'on') return;
+    let cancelled = false;
+    pullLibrary().then(() => {
+      if (!cancelled) void refresh();
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [sync.state, refresh]);
+
+  const importFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const epubs = Array.from(files).filter((f) => /\.epub$/i.test(f.name) || f.type === 'application/epub+zip');
+      if (epubs.length === 0) {
+        setNotice({ kind: 'error', text: 'Only .epub files can be imported.' });
+        return;
+      }
+      for (const file of epubs) {
+        setImporting(file.name);
+        try {
+          const result = await importEpub(file);
+          if (result.duplicate) {
+            setNotice({ kind: 'info', text: `"${result.book.title}" is already in your library.`, openId: result.book.id });
+          } else {
+            setNotice({ kind: 'info', text: `Imported "${result.book.title}".` });
+          }
+        } catch (err) {
+          const text = err instanceof QuotaError ? err.message : `Could not import ${file.name}: ${err instanceof Error ? err.message : String(err)}`;
+          setNotice({ kind: 'error', text });
+        }
+      }
+      setImporting(null);
+      await refresh();
+    },
+    [refresh],
+  );
+
+  const onDrop = (e: DragEvent) => {
+    e.preventDefault();
+    dragDepth.current = 0;
+    setDragging(false);
+    if (e.dataTransfer?.files?.length) void importFiles(e.dataTransfer.files);
+  };
+  const onDragEnter = (e: DragEvent) => {
+    e.preventDefault();
+    dragDepth.current++;
+    setDragging(true);
+  };
+  const onDragLeave = (e: DragEvent) => {
+    e.preventDefault();
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragging(false);
+  };
+
+  const onRemove = async (book: BookRecord) => {
+    if (!window.confirm(`Remove "${book.title}" from your library? Reading progress and bookmarks for it are deleted too.`)) return;
+    await removeBook(book.id);
+    await refresh();
+  };
+
+  return (
+    <div
+      className="min-h-screen"
+      onDrop={onDrop}
+      onDragOver={(e) => e.preventDefault()}
+      onDragEnter={onDragEnter}
+      onDragLeave={onDragLeave}
+    >
+      <header className="mx-auto flex max-w-6xl items-end justify-between gap-4 px-6 pt-12 pb-6">
+        <div>
+          <h1 className="text-3xl font-semibold tracking-tight">Library</h1>
+          <p className="mt-1 flex flex-wrap items-center gap-x-3 text-sm" style={{ color: 'var(--muted)' }}>
+            <span>{books.length === 0 ? 'No books yet.' : `${books.length} ${books.length === 1 ? 'book' : 'books'}`}</span>
+            <SyncBadge status={sync} />
+          </p>
+        </div>
+        <div className="flex items-center gap-3">
+          <input
+            ref={inputRef}
+            type="file"
+            accept=".epub,application/epub+zip"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files) void importFiles(e.target.files);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => inputRef.current?.click()}
+            disabled={importing !== null}
+            className="rounded-md px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
+            style={{ background: 'var(--accent)' }}
+          >
+            {importing ? `Importing ${importing}…` : 'Import EPUB'}
+          </button>
+        </div>
+      </header>
+
+      {notice && (
+        <div className="mx-auto max-w-6xl px-6">
+          <div
+            role="status"
+            className="flex items-center justify-between rounded-md border px-4 py-2 text-sm"
+            style={{ borderColor: notice.kind === 'error' ? '#dc2626' : 'var(--border)', background: 'var(--surface)' }}
+          >
+            <span>{notice.text}</span>
+            <span className="ml-4 flex items-center gap-3">
+              {notice.openId && (
+                <button type="button" className="font-medium hover:underline" style={{ color: 'var(--accent)' }} onClick={() => navigate(buildReaderUrl(notice.openId!))}>
+                  Continue reading
+                </button>
+              )}
+              <button type="button" className="opacity-70 hover:opacity-100" onClick={() => setNotice(null)} aria-label="Dismiss">
+                ×
+              </button>
+            </span>
+          </div>
+        </div>
+      )}
+
+      <main className="mx-auto max-w-6xl px-6 py-6">
+        {loading ? null : books.length === 0 ? (
+          <button
+            type="button"
+            onClick={() => inputRef.current?.click()}
+            className="flex w-full flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-24 text-center"
+            style={{ borderColor: dragging ? 'var(--accent)' : 'var(--border)' }}
+          >
+            <span className="text-lg font-medium">Drop an EPUB here</span>
+            <span className="mt-2 text-sm" style={{ color: 'var(--muted)' }}>
+              or click to choose a file. Books never leave your browser.
+            </span>
+          </button>
+        ) : (
+          <ul className="grid grid-cols-2 gap-6 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+            {books.map((book) => (
+              <li key={book.id}>
+                <BookCard
+                  book={book}
+                  progress={progress.get(book.id)}
+                  onOpen={() => navigate(buildReaderUrl(book.id))}
+                  onRemove={() => void onRemove(book)}
+                />
+              </li>
+            ))}
+          </ul>
+        )}
+      </main>
+
+      {dragging && books.length > 0 && (
+        <div
+          className="pointer-events-none fixed inset-0 flex items-center justify-center text-xl font-medium"
+          style={{ background: 'color-mix(in srgb, var(--bg) 80%, transparent)', border: '3px dashed var(--accent)' }}
+        >
+          Drop to import
+        </div>
+      )}
+    </div>
+  );
+}

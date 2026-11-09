@@ -1,0 +1,684 @@
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
+import type { BookRecord, BookStructure, Location, NavTarget } from '../types.ts';
+import type { BookSession } from '../epub/book-session.ts';
+import { bookIdFromPath, buildReaderUrl, targetFromParams } from '../location/location.ts';
+import { offsetForFragment, offsetOfOccurrence, reconcileOffset, rectForOffset, snippetAt, textLength } from '../location/text-anchor.ts';
+import { findVisibleAnchor, type VisibleAnchor } from '../location/visible-anchor.ts';
+import { flushProgress, percentForLocation, saveProgress, type ProgressBook } from '../store/progress.ts';
+import { useSettings, type ReaderSettings } from '../store/settings.ts';
+import { pushUrlSilently, replaceUrlSilently } from '../ui/router.ts';
+import { ChapterSection, type SectionContent } from './ChapterSection.tsx';
+import { LayoutModel, type HeightChange } from './layout-model.ts';
+import { publishStatus, resetStatus } from './reader-status.ts';
+import { WindowPolicy } from './window-policy.ts';
+
+/** Viewport y where the anchored line sits after a restore. */
+export const ANCHOR_INSET = 16;
+const NEAR_MARGIN = '300% 0px';
+const FAR_MARGIN = '600% 0px';
+const PENDING_TIMEOUT_MS = 6000;
+const SCROLL_END_MS = 200;
+const CAPTURE_INTERVAL_MS = 1000;
+const NAV_KEYS = new Set([' ', 'PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End']);
+
+export interface ReaderHandle {
+  /** Jump to a target. `push` (default true) records a history entry and a return point. */
+  navigateTo(target: NavTarget, opts?: { push?: boolean }): void;
+  /** Jump back to the position before the last navigation. */
+  returnToPrevious(): void;
+  currentLocation(): Location | undefined;
+  /** Text near the current location, for bookmark labels. */
+  currentSnippet(): string;
+  /** Forces an anchor capture and progress write. */
+  flush(): Promise<void>;
+}
+
+interface Props {
+  book: BookRecord;
+  structure: BookStructure;
+  session: BookSession;
+  /** Where to open. Falls back to the first linear section. */
+  initialTarget: NavTarget | undefined;
+  /** Snippet saved with the progress record, used to re-find the offset if the text shifted. */
+  initialSnippet: string | undefined;
+}
+
+interface Pending {
+  target: NavTarget;
+  viewportY: number;
+  snippet?: string;
+  initial: boolean;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+function typographyStyle(s: ReaderSettings): CSSProperties {
+  return {
+    '--font-family': s.fontFamily,
+    '--font-size': `${s.fontSize}px`,
+    '--font-weight': String(s.fontWeight),
+    '--line-height': String(s.lineHeight),
+    '--letter-spacing': `${s.letterSpacing}em`,
+    '--word-spacing': `${s.wordSpacing}em`,
+    '--paragraph-spacing': `${s.paragraphSpacing}em`,
+    '--text-indent': `${s.textIndent}em`,
+    '--text-align': s.textAlign,
+    '--hyphens': s.hyphenate ? 'auto' : 'manual',
+    '--column-width': `${s.columnWidth}px`,
+    '--side-margin': `${s.sideMargin}px`,
+    '--vertical-padding': `${s.verticalPadding}px`,
+    '--chapter-spacing': `${s.chapterSpacing}px`,
+    '--heading-scale': String(s.headingScale),
+    '--max-line': s.maxLineChars > 0 ? `${s.maxLineChars}ch` : 'none',
+    '--image-dim': String(1 - s.imageDim * 0.7),
+  } as CSSProperties;
+}
+
+/** Settings whose change reflows the text and therefore needs re-anchoring. */
+function typographyKey(s: ReaderSettings): string {
+  return [
+    s.fontFamily, s.fontSize, s.fontWeight, s.lineHeight, s.letterSpacing, s.wordSpacing, s.paragraphSpacing,
+    s.textIndent, s.textAlign, s.hyphenate, s.columnWidth, s.sideMargin, s.verticalPadding, s.chapterSpacing,
+    s.showChapterHeadings, s.headingScale, s.maxLineChars,
+  ].join('|');
+}
+
+/** Rough pixels per character for the first estimates, from font size, line height and column width. */
+function estimatePxPerChar(s: ReaderSettings): number {
+  const lineHeightPx = s.fontSize * s.lineHeight;
+  const avgCharWidth = s.fontSize * 0.55;
+  const width = s.columnWidth > 0 ? s.columnWidth : Math.max(320, window.innerWidth - 2 * s.sideMargin);
+  const charsPerLine = Math.max(20, width / avgCharWidth);
+  // Paragraph spacing adds roughly one third of a line per sixty characters of web-novel prose.
+  return (lineHeightPx / charsPerLine) * 1.35;
+}
+
+export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, structure, session, initialTarget, initialSnippet }, ref) {
+  const settings = useSettings();
+  const count = structure.spine.length;
+
+  const columnRef = useRef<HTMLElement | null>(null);
+  const sectionEls = useRef<(HTMLElement | null)[]>(new Array(count).fill(null));
+  const layout = useMemo(
+    () => new LayoutModel({ chars: structure.spine.map((s) => s.chars), pxPerChar: estimatePxPerChar(settings) }),
+    // The model lives for the component's lifetime; typography changes are handled by invalidation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [structure],
+  );
+  const policy = useMemo(() => new WindowPolicy({ count }), [count]);
+  const progressBook: ProgressBook = useMemo(() => ({ id: book.id, spine: structure.spine, totalChars: book.totalChars }), [book, structure]);
+
+  const [mounted, setMounted] = useState<Map<number, SectionContent>>(() => new Map());
+  const mountedRef = useRef<Map<number, SectionContent>>(new Map());
+  const loadingRef = useRef(new Set<number>());
+  const contentRef = useRef(new Set<number>());
+  const renderedLength = useRef(new Map<number, number>());
+  const pendingRef = useRef<Pending | null>(null);
+  const restoredRef = useRef(false);
+  const lastAnchor = useRef<VisibleAnchor | null>(null);
+  const returnPoint = useRef<Location | null>(null);
+  const originRef = useRef(0);
+  const lastEstimatedPxPerChar = useRef(layout.pxPerChar);
+  const disposed = useRef(false);
+  const nearIO = useRef<IntersectionObserver | null>(null);
+  const farIO = useRef<IntersectionObserver | null>(null);
+  const ro = useRef<ResizeObserver | null>(null);
+
+  const clampIndex = useCallback((i: number) => Math.max(0, Math.min(count - 1, Math.floor(i))), [count]);
+
+  const bodyFor = useCallback((spine: number): HTMLElement | undefined => {
+    const el = sectionEls.current[spine];
+    return (el?.firstElementChild as HTMLElement | null) ?? undefined;
+  }, []);
+
+  /** Document y of section 0's top. Sections sit at origin + layout.top(i). */
+  const computeOrigin = useCallback(() => {
+    const first = sectionEls.current[0];
+    if (first) originRef.current = first.getBoundingClientRect().top + window.scrollY;
+    return originRef.current;
+  }, []);
+
+  const relativeScrollY = useCallback(() => window.scrollY + ANCHOR_INSET - originRef.current, []);
+
+  const publishLocation = useCallback(
+    (loc: Location) => {
+      publishStatus({ location: loc, spine: loc.spine, percent: percentForLocation(progressBook, loc, renderedLength.current.get(loc.spine)) });
+    },
+    [progressBook],
+  );
+
+  const writeUrl = useCallback(
+    (loc: Location, mode: 'replace' | 'push') => {
+      const url = buildReaderUrl(book.id, loc);
+      try {
+        if (mode === 'push') pushUrlSilently(url, loc);
+        else replaceUrlSilently(url, loc);
+      } catch {
+        // Safari rate limits history updates. The next capture retries.
+      }
+    },
+    [book.id],
+  );
+
+  const persist = useCallback(
+    (anchor: VisibleAnchor) => {
+      saveProgress(progressBook, anchor.location, { snippet: anchor.snippet, renderedLength: renderedLength.current.get(anchor.location.spine) });
+    },
+    [progressBook],
+  );
+
+  /**
+   * Reads the first visible line and records it as the current position. When the previously
+   * anchored character has not moved, the previous anchor is kept, so the reader's own restoring
+   * scrolls never rewrite the URL or the saved offset with a re-derived neighbour.
+   */
+  const capture = useCallback((): VisibleAnchor | undefined => {
+    if (pendingRef.current || !restoredRef.current || !columnRef.current) return undefined;
+    const previous = lastAnchor.current;
+    if (previous) {
+      const body = bodyFor(previous.location.spine);
+      const rect = body ? rectForOffset(body, previous.location.offset) : undefined;
+      if (rect && rect.height > 0 && Math.abs(rect.top - previous.viewportY) < 0.5) return previous;
+    }
+    const anchor = findVisibleAnchor(columnRef.current, ANCHOR_INSET, {
+      bodyFor,
+      indexAtY: (y) => clampIndex(layout.indexAtY(y - originRef.current)),
+    });
+    if (!anchor || !layout.isMeasured(anchor.location.spine)) return undefined;
+    lastAnchor.current = anchor;
+    writeUrl(anchor.location, 'replace');
+    publishLocation(anchor.location);
+    persist(anchor);
+    return anchor;
+  }, [bodyFor, clampIndex, layout, persist, publishLocation, writeUrl]);
+
+  /** Writes display heights for placeholders. Sections with content size themselves. */
+  const applyPlaceholderHeights = useCallback((changes: HeightChange[]) => {
+    for (const c of changes) {
+      const el = sectionEls.current[c.index];
+      if (el && !contentRef.current.has(c.index)) el.style.height = `${c.height}px`;
+    }
+  }, []);
+
+  /* ---------- mounting ---------- */
+
+  const load = useCallback(
+    (i: number) => {
+      if (loadingRef.current.has(i) || mountedRef.current.has(i)) return;
+      loadingRef.current.add(i);
+      session
+        .chapter(i)
+        .then((chapter) => {
+          loadingRef.current.delete(i);
+          if (disposed.current || !policy.has(i) || mountedRef.current.has(i)) return;
+          const content: SectionContent = { html: chapter.html };
+          if (chapter.bodyClass) content.bodyClass = chapter.bodyClass;
+          if (chapter.lang) content.lang = chapter.lang;
+          if (chapter.dir) content.dir = chapter.dir;
+          mountedRef.current.set(i, content);
+          setMounted(new Map(mountedRef.current));
+        })
+        .catch(() => {
+          loadingRef.current.delete(i);
+        });
+    },
+    [policy, session],
+  );
+
+  const syncMounted = useCallback(() => {
+    const desired = policy.mounted();
+    let changed = false;
+    let delta = 0;
+    for (const i of Array.from(mountedRef.current.keys())) {
+      if (desired.has(i)) continue;
+      const el = sectionEls.current[i];
+      if (el && contentRef.current.has(i)) {
+        layout.setMeasured(i, el.getBoundingClientRect().height);
+        const released = layout.setContent(i, false, relativeScrollY());
+        el.style.height = `${released.height}px`;
+        delta += released.delta;
+      }
+      mountedRef.current.delete(i);
+      contentRef.current.delete(i);
+      renderedLength.current.delete(i);
+      changed = true;
+    }
+    if (delta !== 0 && !pendingRef.current) window.scrollBy(0, delta);
+    if (changed) setMounted(new Map(mountedRef.current));
+    for (const i of desired) load(i);
+  }, [layout, load, policy, relativeScrollY]);
+
+  /* ---------- heights ---------- */
+
+  const applyReestimate = useCallback(
+    (all = false) => {
+      const ratio = lastEstimatedPxPerChar.current > 0 ? layout.pxPerChar / lastEstimatedPxPerChar.current : Infinity;
+      if (!all && Math.abs(ratio - 1) < 0.1) return;
+      lastEstimatedPxPerChar.current = layout.pxPerChar;
+      const from = all ? 0 : clampIndex(layout.indexAtY(relativeScrollY())) + 1;
+      applyPlaceholderHeights(layout.reestimate(1, from));
+    },
+    [applyPlaceholderHeights, clampIndex, layout, relativeScrollY],
+  );
+
+  const resolvePending = useCallback(
+    (i: number) => {
+      const pending = pendingRef.current;
+      const el = sectionEls.current[i];
+      const body = bodyFor(i);
+      if (!pending || pending.target.spine !== i || !el || !body) return;
+      clearTimeout(pending.timer);
+      pendingRef.current = null;
+      layout.setMeasured(i, el.getBoundingClientRect().height);
+      computeOrigin();
+
+      const t = pending.target;
+      let offset =
+        t.offset ??
+        (t.fragment ? offsetForFragment(body, t.fragment) : undefined) ??
+        (t.match ? offsetOfOccurrence(body, t.match.query, t.match.occurrence) ?? offsetOfOccurrence(body, t.match.query, 0) : undefined) ??
+        0;
+      if (pending.snippet) offset = reconcileOffset(body, offset, pending.snippet);
+      const rect = rectForOffset(body, offset);
+      const dy = rect ? rect.top - pending.viewportY : el.getBoundingClientRect().top - ANCHOR_INSET;
+      window.scrollBy(0, Math.max(-window.scrollY, dy));
+
+      const loc: Location = { spine: i, offset: rect ? offset : 0 };
+      const anchor: VisibleAnchor = { location: loc, viewportY: pending.viewportY, snippet: snippetAt(body, loc.offset) };
+      lastAnchor.current = anchor;
+      restoredRef.current = true;
+      writeUrl(loc, 'replace');
+      publishLocation(loc);
+      publishStatus({ restored: true });
+      if (!pending.initial) persist(anchor);
+      // The focus window follows the landing point so placeholders around it are true-scale.
+      const moved = layout.setFocus(i, relativeScrollY());
+      applyPlaceholderHeights(moved.changes);
+      if (moved.delta !== 0) window.scrollBy(0, moved.delta);
+      applyReestimate();
+    },
+    [applyPlaceholderHeights, applyReestimate, bodyFor, computeOrigin, layout, persist, publishLocation, relativeScrollY, writeUrl],
+  );
+
+  const applyHeightChanges = useCallback(
+    (changes: HeightChange[]) => {
+      if (changes.length === 0) return;
+      const delta = pendingRef.current ? 0 : layout.compensation(changes, relativeScrollY());
+      for (const c of changes) layout.setMeasured(c.index, c.height);
+      if (delta !== 0) window.scrollBy(0, delta);
+      applyReestimate();
+    },
+    [applyReestimate, layout, relativeScrollY],
+  );
+
+  const onContentReady = useCallback(
+    (i: number) => {
+      const el = sectionEls.current[i];
+      const body = bodyFor(i);
+      if (!el || !body) return;
+      contentRef.current.add(i);
+      renderedLength.current.set(i, textLength(body));
+      layout.setContent(i, true, relativeScrollY());
+      if (pendingRef.current?.target.spine === i) {
+        resolvePending(i);
+        return;
+      }
+      applyHeightChanges([{ index: i, height: el.getBoundingClientRect().height }]);
+    },
+    [applyHeightChanges, bodyFor, layout, relativeScrollY, resolvePending],
+  );
+
+  /* ---------- navigation ---------- */
+
+  const cancelPending = useCallback(() => {
+    const pending = pendingRef.current;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pendingRef.current = null;
+    restoredRef.current = true;
+    publishStatus({ restored: true });
+  }, []);
+
+  const goTo = useCallback(
+    (target: NavTarget, opts: { viewportY?: number; snippet?: string; initial?: boolean } = {}) => {
+      const spine = clampIndex(target.spine);
+      if (pendingRef.current) clearTimeout(pendingRef.current.timer);
+      const timer = setTimeout(() => {
+        // Content never arrived. Fall back to the section top so the reader stays usable.
+        if (!pendingRef.current) return;
+        cancelPending();
+        const el = sectionEls.current[spine];
+        if (el) window.scrollBy(0, el.getBoundingClientRect().top - ANCHOR_INSET);
+      }, PENDING_TIMEOUT_MS);
+      pendingRef.current = { target: { ...target, spine }, viewportY: opts.viewportY ?? ANCHOR_INSET, snippet: opts.snippet, initial: opts.initial ?? false, timer };
+      policy.jumpTo(spine);
+      syncMounted();
+      if (contentRef.current.has(spine)) resolvePending(spine);
+    },
+    [cancelPending, clampIndex, policy, resolvePending, syncMounted],
+  );
+
+  const navigateTo = useCallback(
+    (target: NavTarget, opts: { push?: boolean } = {}) => {
+      const push = opts.push ?? true;
+      if (push) {
+        const current = lastAnchor.current?.location ?? null;
+        returnPoint.current = current;
+        publishStatus({ returnPoint: current ?? undefined });
+        try {
+          pushUrlSilently(buildReaderUrl(book.id, target), target);
+        } catch {
+          // Rate limited. The jump still happens.
+        }
+      }
+      goTo(target);
+    },
+    [book.id, goTo],
+  );
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      navigateTo,
+      returnToPrevious: () => {
+        const point = returnPoint.current;
+        if (point) navigateTo(point);
+      },
+      currentLocation: () => lastAnchor.current?.location,
+      currentSnippet: () => lastAnchor.current?.snippet ?? '',
+      flush: async () => {
+        capture();
+        await flushProgress({ immediate: true });
+      },
+    }),
+    [capture, navigateTo],
+  );
+
+  /* ---------- section registration and observers ---------- */
+
+  const register = useCallback(
+    (i: number, el: HTMLElement | null) => {
+      const previous = sectionEls.current[i];
+      if (previous && previous !== el) {
+        nearIO.current?.unobserve(previous);
+        farIO.current?.unobserve(previous);
+        ro.current?.unobserve(previous);
+      }
+      sectionEls.current[i] = el;
+      if (!el) return;
+      if (!contentRef.current.has(i)) el.style.height = `${layout.height(i)}px`;
+      nearIO.current?.observe(el);
+      farIO.current?.observe(el);
+      ro.current?.observe(el);
+    },
+    [layout],
+  );
+
+  useLayoutEffect(() => {
+    disposed.current = false;
+    const previousRestoration = history.scrollRestoration;
+    history.scrollRestoration = 'manual';
+    resetStatus();
+
+    const indexOf = (target: Element) => Number((target as HTMLElement).dataset.spine);
+    // While a jump is pending, entries from the region being left must not mount anything.
+    const acceptEnter = (i: number) => {
+      const p = pendingRef.current;
+      return !p || Math.abs(p.target.spine - i) <= 2;
+    };
+    const afterObservation = () => {
+      if (!pendingRef.current) policy.clearPinned();
+      if (policy.recompute() || true) syncMounted();
+    };
+
+    nearIO.current = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          const i = indexOf(e.target);
+          if (e.isIntersecting && !acceptEnter(i)) continue;
+          policy.observeNear(i, e.isIntersecting);
+        }
+        afterObservation();
+      },
+      { rootMargin: NEAR_MARGIN },
+    );
+    farIO.current = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          const i = indexOf(e.target);
+          if (e.isIntersecting && !acceptEnter(i)) continue;
+          policy.observeFar(i, e.isIntersecting);
+        }
+        afterObservation();
+      },
+      { rootMargin: FAR_MARGIN },
+    );
+    ro.current = new ResizeObserver((entries) => {
+      const changes: HeightChange[] = [];
+      for (const e of entries) {
+        const i = indexOf(e.target);
+        if (!Number.isFinite(i) || !contentRef.current.has(i)) continue;
+        const h = e.borderBoxSize?.[0]?.blockSize ?? e.target.getBoundingClientRect().height;
+        if (Math.abs(h - layout.height(i)) > 0.5) changes.push({ index: i, height: h });
+      }
+      computeOrigin();
+      applyHeightChanges(changes);
+    });
+
+    for (let i = 0; i < count; i++) {
+      const el = sectionEls.current[i];
+      if (el) {
+        nearIO.current.observe(el);
+        farIO.current.observe(el);
+        ro.current.observe(el);
+      }
+    }
+    computeOrigin();
+
+    const firstLinear = Math.max(0, structure.spine.findIndex((s) => s.linear));
+    const target: NavTarget = initialTarget ?? { spine: firstLinear };
+    goTo(target, { initial: true, snippet: initialTarget?.offset !== undefined ? initialSnippet : undefined });
+
+    return () => {
+      disposed.current = true;
+      nearIO.current?.disconnect();
+      farIO.current?.disconnect();
+      ro.current?.disconnect();
+      if (pendingRef.current) clearTimeout(pendingRef.current.timer);
+      history.scrollRestoration = previousRestoration;
+    };
+    // Mount-only: the book and session are fixed for this component instance.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /* ---------- scroll tracking ---------- */
+
+  useEffect(() => {
+    let raf = 0;
+    let endTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastCapture = 0;
+    let lastFraction = 0;
+    let lastSpine = -1;
+
+    const frame = () => {
+      raf = 0;
+      const rel = relativeScrollY();
+      const i = clampIndex(layout.indexAtY(rel));
+      const now = performance.now();
+      if (i !== lastSpine) {
+        lastSpine = i;
+        policy.setFocus(i);
+        session.prefetch(i + 1);
+        session.prefetch(i + 2);
+        if (!pendingRef.current) {
+          const moved = layout.setFocus(i, rel);
+          applyPlaceholderHeights(moved.changes);
+          if (moved.delta !== 0) window.scrollBy(0, moved.delta);
+        }
+      }
+      const fraction = Math.max(0, Math.min(1, (relativeScrollY() - layout.top(i)) / Math.max(1, layout.height(i))));
+      if (now - lastFraction > 120) {
+        lastFraction = now;
+        publishStatus({ spine: i, chapterFraction: fraction });
+      }
+      if (now - lastCapture > CAPTURE_INTERVAL_MS) {
+        lastCapture = now;
+        capture();
+      }
+    };
+    const onScroll = () => {
+      if (!raf) raf = requestAnimationFrame(frame);
+      if (endTimer) clearTimeout(endTimer);
+      endTimer = setTimeout(() => {
+        lastCapture = performance.now();
+        capture();
+      }, SCROLL_END_MS);
+    };
+    // Any user scroll input abandons a pending jump so the reader never snaps back later.
+    const onUserScroll = () => cancelPending();
+    const onKey = (e: KeyboardEvent) => {
+      if (NAV_KEYS.has(e.key) && !(e.target instanceof HTMLInputElement)) cancelPending();
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('wheel', onUserScroll, { passive: true });
+    window.addEventListener('touchmove', onUserScroll, { passive: true });
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('wheel', onUserScroll);
+      window.removeEventListener('touchmove', onUserScroll);
+      window.removeEventListener('keydown', onKey);
+      if (raf) cancelAnimationFrame(raf);
+      if (endTimer) clearTimeout(endTimer);
+    };
+  }, [applyPlaceholderHeights, cancelPending, capture, clampIndex, layout, policy, relativeScrollY, session]);
+
+  /* ---------- typography and resize ---------- */
+
+  const typoKey = typographyKey(settings);
+  const firstTypo = useRef(true);
+
+  /**
+   * Re-anchors after a reflow: re-measures mounted sections, re-estimates everything else, and
+   * scrolls so the last anchored line sits where it was. Runs before paint when called from a
+   * layout effect, so the user sees the new layout already in place.
+   */
+  const reanchor = useCallback(() => {
+    const anchor = lastAnchor.current;
+    layout.invalidateMeasurements();
+    for (const i of contentRef.current) {
+      const el = sectionEls.current[i];
+      if (el) layout.setMeasured(i, el.getBoundingClientRect().height);
+    }
+    applyReestimate(true);
+    computeOrigin();
+    if (anchor && !pendingRef.current) {
+      const body = bodyFor(anchor.location.spine);
+      const rect = body ? rectForOffset(body, anchor.location.offset) : undefined;
+      if (rect) window.scrollBy(0, rect.top - anchor.viewportY);
+    }
+  }, [applyReestimate, bodyFor, computeOrigin, layout]);
+
+  useLayoutEffect(() => {
+    if (firstTypo.current) {
+      firstTypo.current = false;
+      return;
+    }
+    reanchor();
+    // A font that is still loading reflows once more when it arrives.
+    if (document.fonts && document.fonts.status === 'loading') {
+      let cancelled = false;
+      document.fonts.ready.then(() => {
+        if (!cancelled && !disposed.current) reanchor();
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    return undefined;
+  }, [typoKey, reanchor]);
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onResize = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(reanchor, 120);
+    };
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      if (timer) clearTimeout(timer);
+    };
+  }, [reanchor]);
+
+  /* ---------- history, persistence, links ---------- */
+
+  useEffect(() => {
+    const onPop = () => {
+      if (bookIdFromPath(window.location.pathname) !== book.id) return;
+      const state = history.state as Partial<NavTarget> | null;
+      const target = state && typeof state.spine === 'number' ? (state as NavTarget) : targetFromParams(window.location.search);
+      if (target) goTo(target);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, [book.id, goTo]);
+
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState !== 'hidden') return;
+      capture();
+      void flushProgress({ immediate: true });
+    };
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', onHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', onHide);
+      capture();
+      void flushProgress({ immediate: true });
+    };
+  }, [capture]);
+
+  const onClick = useCallback(
+    (e: React.MouseEvent) => {
+      const a = (e.target as Element).closest('a[data-spine]') as HTMLAnchorElement | null;
+      if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+      e.preventDefault();
+      const spine = Number(a.dataset.spine);
+      if (!Number.isInteger(spine) || spine < 0 || spine >= count) return;
+      const fragment = a.dataset.fragment;
+      navigateTo(fragment ? { spine, fragment } : { spine });
+    },
+    [count, navigateTo],
+  );
+
+  const style = useMemo(() => typographyStyle(settings), [settings]);
+  const className = ['reading-column', settings.columnWidth === 0 ? 'full-width' : '', settings.showChapterHeadings ? '' : 'hide-headings']
+    .filter(Boolean)
+    .join(' ');
+
+  const sections = useMemo(() => {
+    const out = [];
+    for (let i = 0; i < count; i++) {
+      out.push(<ChapterSection key={i} index={i} content={mounted.get(i)} register={register} onContentReady={onContentReady} />);
+    }
+    return out;
+  }, [count, mounted, onContentReady, register]);
+
+  return (
+    <main ref={columnRef} className={className} style={style} lang={book.language} onClick={onClick}>
+      {sections}
+      <div className="end-spacer" aria-hidden="true" style={{ height: `calc(100vh + 200px)` }} />
+    </main>
+  );
+});

@@ -1,0 +1,600 @@
+# Reader design
+
+This document is the architecture and spec for a local-first, browser-based
+EPUB reader built around continuous vertical scrolling. It records the decisions
+the implementation must follow. Where a decision has a known tradeoff, the
+tradeoff is stated next to it.
+
+## 1. Goals and non-goals
+
+The reader must scroll through an entire EPUB like one long web page, keep a
+stable text position across reloads and typography changes, represent every
+position as a URL, and store books and progress in IndexedDB. It must stay smooth
+on books with more than a thousand chapters. The two reference fixtures in
+`fixtures/` have 864 and 1182 spine items.
+
+Out of scope: accounts, sync, DRM, pagination, annotations beyond bookmarks,
+mobile layouts beyond basic responsiveness.
+
+## 2. Stack
+
+| Concern | Choice | Reason |
+|---|---|---|
+| UI | React 19, TypeScript strict, Vite | Spec default, fast dev loop |
+| Styling | Tailwind CSS 4 for chrome, CSS custom properties for book text | Typography changes must be one style recalculation, not a React render |
+| Storage | Dexie 4 over IndexedDB | Small, typed, handles versioning |
+| ZIP | fflate | Small, fast, works in a worker |
+| Sanitizing | DOMPurify | Standard, configurable |
+| Tests | Vitest with jsdom, fake-indexeddb, Playwright for end-to-end | Unit tests for pure logic, browser tests for scrolling and restoration |
+| Routing | A 60-line router over the History API | Two routes. A router library would re-render on every `replaceState` during scrolling |
+
+EPUB.js is not used. Its rendering model is iframe-per-section with its own
+pagination and scroll management, which conflicts with a single native scroll
+surface.
+
+## 3. Module boundaries
+
+```
+src/
+├── epub/                   EPUB parsing and resource access (no DOM rendering)
+│   ├── container.ts        container.xml → OPF path
+│   ├── opf.ts              OPF → metadata, manifest, spine
+│   ├── toc.ts              nav.xhtml or toc.ncx → TocEntry[]
+│   ├── hash.ts             SHA-256 of the file → bookId
+│   ├── text.ts             tag stripping for text lengths and search
+│   ├── book-worker.ts      Web Worker: holds unzipped files, serves bytes, searches
+│   └── book-session.ts     Main-thread client for the worker, blob URL cache
+│
+├── content/                Chapter HTML → safe, styled DOM fragments
+│   ├── process-chapter.ts  DOMParser, DOMPurify, link and image rewriting
+│   └── css-filter.ts       Publisher CSS → allowlisted, scoped CSS
+│
+├── location/               Reading positions, independent of React
+│   ├── location.ts         Location type, URL encode and decode
+│   ├── text-anchor.ts      DOM ↔ character offset mapping
+│   └── visible-anchor.ts   Find the first visible text position in the viewport
+│
+├── reader/                 Rendering and virtualization
+│   ├── layout-model.ts     Heights, prefix sums, estimates, compensation
+│   ├── window-policy.ts    Which spine indices are mounted
+│   ├── Reader.tsx          Orchestrates sections, observers, restoration
+│   ├── ChapterSection.tsx  One spine item, memoized
+│   └── use-scroll-tracker.ts  Current chapter and debounced anchor updates
+│
+├── store/                  Persistence
+│   ├── db.ts               Dexie schema
+│   ├── library.ts          Import, list, remove books
+│   ├── progress.ts         Debounced progress saves
+│   ├── bookmarks.ts
+│   └── settings.ts         Global and per-book settings, useSyncExternalStore
+│
+├── ui/                     Application chrome
+│   ├── App.tsx, router.ts
+│   ├── library/            Library page, import drop zone, book cards
+│   └── reader/             Toolbar, TOC, bookmarks, search, settings panel, status bar
+│
+└── fonts/                  Custom font files via the FontFace API
+```
+
+Rules that keep the boundaries honest:
+
+- `epub/` and `location/` never import React.
+- `reader/layout-model.ts` and `reader/window-policy.ts` are pure and unit tested.
+- Only `reader/Reader.tsx` touches `window.scrollTo`.
+- Only `store/progress.ts` writes to the `progress` table.
+
+## 4. Data model
+
+```ts
+// Library card data. Small, because the library page loads every record.
+interface BookRecord {
+  id: string;              // first 32 hex chars of SHA-256 of the file bytes
+  title: string;
+  author: string;
+  language?: string;
+  addedAt: number;
+  fileSize: number;
+  cover?: { data: ArrayBuffer; type: string };
+  spineCount: number;
+  totalChars: number;      // sum of chars over linear spine items
+}
+
+// Reading order and table of contents. Loaded only when a book is opened.
+interface BookStructure { bookId: string; spine: SpineItem[]; toc: TocEntry[] }
+
+interface SpineItem {
+  idref: string;
+  href: string;            // path inside the zip, resolved against the OPF directory, NFC, decoded
+  mediaType: string;
+  chars: number;           // stripped text length, computed at import
+  title?: string;          // first heading or TOC label, for the chapter indicator
+  linear: boolean;         // false for linear="no" items and the nav document
+}
+
+interface TocEntry { label: string; spine: number; fragment?: string; children: TocEntry[] }
+
+interface ProgressRecord {
+  bookId: string; spine: number; offset: number; percent: number; updatedAt: number;
+  snippet?: string;        // text at the offset, used to re-find the position if the text shifts
+  chapterTitle?: string;
+}
+
+interface BookmarkRecord { id?: number; bookId: string; spine: number; offset: number; snippet: string; createdAt: number }
+
+interface FileRecord { bookId: string; data: ArrayBuffer }    // the raw EPUB
+
+interface SettingsRecord { key: 'global' | `book:${string}`; value: Partial<ReaderSettings> }
+
+interface FontRecord { family: string; blob: Blob }
+```
+
+Dexie schema, version 1:
+
+```
+books:     'id, addedAt'
+structure: 'bookId'
+files:     'bookId'
+progress:  'bookId, updatedAt'
+bookmarks: '++id, bookId, [bookId+spine]'
+settings:  'key'
+fonts:     'family'
+```
+
+The raw EPUB is stored once as an ArrayBuffer (Blobs do not round-trip through
+every IndexedDB implementation). Opening a book unzips it in the worker.
+Unzipping a 6.5 MB fixture takes well under a second and avoids storing more
+than a thousand small records per book. `removeBook` deletes from all six
+book-keyed tables in one transaction. The first import calls
+`navigator.storage.persist()` so the browser does not evict the library under
+storage pressure, and a quota failure is reported with the file size.
+
+Non-linear spine items (covers marked `linear="no"`, the navigation document)
+render in the flow so indices stay stable, but they do not count toward
+`totalChars` or the chapter indicator, and the book opens on the first linear
+item.
+
+## 5. Reading location
+
+### 5.1 Definition
+
+```ts
+interface Location {
+  spine: number;   // index into BookRecord.spine
+  offset: number;  // character offset into the rendered chapter's text content
+}
+```
+
+The offset counts characters across all text nodes of the chapter's rendered
+root, in document order, exactly as `Node.textContent` would concatenate them.
+It does not depend on fonts, widths, or window size, so it survives reflow. It
+does depend on the sanitizer producing the same DOM for the same input, which
+is true for a fixed DOMPurify configuration.
+
+EPUB CFI was considered. A CFI encodes a path through the original document
+and would be portable to other readers. The reader renders a sanitized copy of
+the document, so a CFI computed against the rendered DOM would not be portable
+anyway, and resolving a CFI requires the same TreeWalker work as resolving an
+offset. The offset is shorter in a URL and simpler to test. The URL format
+leaves room to add a `cfi` parameter later.
+
+### 5.2 URL and navigation targets
+
+```
+/read/{bookId}?chapter={spine}&loc={offset}
+/read/{bookId}?chapter={spine}&frag={elementId}
+```
+
+`chapter` is the 0-based spine index. `loc` is the offset. Both are optional.
+Without them the reader resumes the saved progress, or the start of the book.
+
+Navigation inside the reader uses a `NavTarget`: `{ spine, offset? , fragment?,
+match? }`. A TOC entry or internal link carries a fragment, a search hit carries
+`match: { query, occurrence }`, and either becomes an offset only after the
+target chapter is rendered. The history entry is pushed at click time with the
+fragment form of the URL and replaced with the offset form once resolved, so
+Back always returns to a precise position. `history.state` carries the target
+too and is preferred over the URL on `popstate`.
+
+Scrolling updates the URL with `history.replaceState`, at scroll end (200 ms
+of no scroll events) and at most every 1000 ms during a long scroll. The
+resolved location is also written as soon as the initial restore completes, so
+a bare `/read/{id}` never stays bare. Explicit navigation uses
+`history.pushState`. `popstate` navigates within the open reader without
+remounting it. `history.scrollRestoration` is set to `manual` while the reader
+is mounted, so the browser never restores a stale pixel offset over the anchor.
+History calls are wrapped in try/catch because Safari rate-limits them.
+
+### 5.3 Finding the visible anchor
+
+`visible-anchor.ts` samples the point just below the top inset of the reading
+column (the inset is the top padding, so the sample lands on the first visible
+line) with `document.caretPositionFromPoint`, falling back to
+`caretRangeFromPoint`. It samples at three x positions across the column and
+steps y down by 8 px up to 12 times until it hits a text node inside a mounted
+section. If nothing is hit, it falls back to a TreeWalker over the section that
+contains the viewport top and returns the first text node whose bounding rect
+bottom is below the sample y.
+
+The result is converted to a `Location` by `text-anchor.ts`, which sums the
+lengths of preceding text nodes in that section. The sum is computed with a
+TreeWalker on demand. Chapters are a few thousand nodes at most, so this is
+sub-millisecond.
+
+### 5.4 Resolving a location
+
+Given a `Location`, `text-anchor.ts` walks the section's text nodes until the
+cumulative length passes `offset`. Whitespace-only nodes, text under
+`display: none`, and SVG metadata have no boxes, so the resolver moves forward
+(then backward) to the nearest text node that has a client rect and builds a
+one-character `Range` there. The reader then scrolls by the difference between
+that rect's top and the recorded viewport y. A section with no laid-out text
+resolves to its own box top. If the section is not mounted, the reader mounts
+it first (section 7.3).
+
+When restoring saved progress, the stored snippet is compared with the text at
+the offset. If they differ (the sanitizer or the book changed), the nearest
+occurrence of the snippet wins. Deep links carry no snippet and resolve the
+offset as given.
+
+## 6. EPUB processing
+
+### 6.1 Import
+
+1. Read the `File` into an `ArrayBuffer`.
+2. Hash with `crypto.subtle.digest('SHA-256')`. If a book with that id exists,
+   stop and report a duplicate.
+3. Transfer the buffer to the book worker. The worker unzips with fflate and
+   returns `container.xml`, the OPF, and the nav or NCX document as strings.
+4. Parse those on the main thread with `DOMParser` (workers have no XML parser).
+   Build `spine`, `toc`, metadata, and locate the cover (EPUB 3 `properties="cover-image"`,
+   EPUB 2 `<meta name="cover">`, or a manifest item whose id contains "cover").
+5. Ask the worker for stripped text lengths of every spine item
+   (`epub/text.ts`, a regex tag stripper with entity decoding for the common
+   entities). Store them as `chars`.
+6. Write `BookRecord` and `FileRecord` in one Dexie transaction.
+
+### 6.2 Opening
+
+The reader page loads `BookRecord` and `FileRecord`, transfers the Blob's
+buffer to a fresh worker, and waits for `ready`. The worker keeps the file map
+for the session. Closing the reader terminates the worker and revokes blob URLs.
+
+### 6.3 Chapter processing (main thread)
+
+`processChapter(xhtml, options)`:
+
+1. Replace HTML named entities that XML does not define (`&nbsp;` and the
+   like) with numeric references, then parse as `application/xhtml+xml`. If
+   the document contains a `parsererror`, expand self-closing non-void tags
+   (`<a id="x"/>`) to open and close pairs and reparse as `text/html`.
+2. Collect `<link rel="stylesheet">` hrefs and `<style>` contents. Linked
+   sheets are keyed by zip path, inline sheets by content hash.
+3. Keep only the default branch of `epub:switch`. Unhide footnotes and
+   endnotes (`epub:type` containing `footnote`, `endnote`, `rearnote`, or
+   `note`) and mark them `data-note`, since publishers hide them for pop-up
+   reading systems. Remove elements hidden inline (`hidden`, `display: none`),
+   SVG `desc`, `title`, and `metadata`, and any publisher-supplied
+   `data-spine` or `data-fragment` attribute.
+4. Sanitize with DOMPurify in place. Forbidden tags: `script`, `style`,
+   `link`, `meta`, `iframe`, `object`, `embed`, `form`, `input`, `button`,
+   `textarea`, `select`, `video`, `audio`, `source`, `track`, `picture`,
+   `base`, `noscript`, `template`, `title`. Forbidden attributes: `srcset`,
+   `sizes`, `loading`, `ping`, `formaction`, `poster`. `svg` is allowed
+   because covers use it. `epub:type`, `xlink:href`, and `data-note` are
+   added to the allowed attributes. `SANITIZE_DOM` is off because ids such as
+   `title` are ordinary in EPUBs and nothing reads named document properties.
+5. Filter inline `style` attributes through the property allowlist (6.4).
+6. Rewrite `img[src]`, `image[href]`, `image[xlink:href]`: an absolute URL is
+   moved to `data-external-src` so nothing loads from the network; a relative
+   path is resolved against the chapter path, fetched from the worker, and
+   replaced with a reference-counted blob URL plus `width` and `height` from
+   the image header. Missing resources get `data-missing-src`.
+7. Rewrite `a[href]` and SVG `a[xlink:href]`. A relative href that resolves to
+   a spine item gets a real reader URL (`/read/{id}?chapter=N&frag=id`) plus
+   `data-spine` and `data-fragment` so a plain left click is intercepted and
+   a modified click opens a tab. Absolute hrefs get `target="_blank"` and
+   `rel="noopener noreferrer"`. Links to non-spine resources lose their href.
+8. Return `{ html, title, bodyClass, lang, dir, styles }`. The body's classes
+   go on the `.chapter-body` element so scoped rules like `body.calibre p`
+   still match, and `lang` makes `hyphens: auto` and CJK fallback work.
+
+### 6.4 Publisher CSS
+
+User typography must win, and book formatting that carries meaning must
+survive. The filter keeps only these properties from publisher CSS and inline
+styles, each read by name in both shorthand and longhand form:
+
+| Property | Kept values |
+|---|---|
+| `font-style`, `font-variant*`, `text-transform`, `vertical-align`, `white-space*`, `unicode-bidi` | any |
+| `font-weight` | `bold`, `bolder`, numeric 600 and above |
+| `text-decoration*` | anything except `none` |
+| `text-align` | `center`, `right`, `end` (left and justify are the user's choice) |
+| `margin-left`, `padding-left`, and the `inline-start` forms | 0 to 4 em, clamped, so hanging indents and verse survive |
+| `direction` | `ltr`, `rtl` |
+| `display` | `none`, `block`, `inline`, `inline-block`, `list-item`, `table`, `table-row`, `table-cell` |
+
+Everything else is dropped, including `font-family`, `font-size`, `color`,
+`background`, `text-indent` (the reader's first-line indent setting owns it),
+widths, and positioning. `@import`, `@charset`, `@font-face`,
+`@namespace`, `@page`, and `@keyframes` are dropped. `@media` blocks are kept
+when they match the screen (`all`, `screen`, or a passing `matchMedia`),
+`@supports` blocks when `CSS.supports` passes, and `@layer` blocks always.
+Selector lists are split at top-level commas (respecting parentheses,
+brackets, quotes, and escapes). `html` and `body` compounds map to
+`.chapter-body` keeping their own classes, other selectors are prefixed with
+`.chapter-body `, and namespace prefixes like `[epub|type]` become the escaped
+attribute names the HTML DOM carries. The filter uses `CSSStyleSheet.replaceSync`
+and the CSSOM so it never parses CSS by hand.
+
+The reader stylesheet then sets typography through custom properties on the
+reading column and applies `font-family: inherit`, `line-height: inherit`,
+`color: inherit`, `letter-spacing: inherit`, and `background: transparent` to
+every descendant with `!important`. Links keep the accent color. Headings get
+em-based sizes relative to the body size, lists get their markers back
+(Tailwind's preflight removes them), images and SVG are capped at the column
+width, and tables get thin borders. Empty paragraphs (`<p/>`, common in
+web-novel EPUBs as spacers) are collapsed with `p:empty { display: none }`
+since the paragraph spacing setting already provides the gap. Only colors
+transition when settings change; layout properties never do, so the anchor is
+restored once against the final layout.
+
+## 7. Rendering and virtualization
+
+### 7.1 Scroll surface
+
+The document scrolls. There is no inner scroll container, so trackpad inertia,
+overscroll, keyboard paging, and the browser's own scrollbar behave natively.
+`html { overflow-anchor: none }` disables the browser's scroll anchoring so
+the reader's own compensation (7.4) is the only thing adjusting scroll.
+
+### 7.2 DOM shape
+
+```
+<main class="reading-column" style="--font-family: ...; --font-size: ...">
+  <section data-spine="0" style="height: 2140px"></section>    placeholder
+  <section data-spine="1">...sanitized chapter HTML...</section> mounted
+  <section data-spine="2">...</section>                          mounted
+  <section data-spine="3" style="height: 3010px"></section>     placeholder
+  ...one section per spine item...
+</main>
+```
+
+Every spine item always has a `<section>`. A thousand empty sections cost
+nothing measurable. A mounted section has content and `height: auto`. A
+placeholder has an explicit height equal to its last measured height, or an
+estimate if it has never been measured.
+
+### 7.3 Window policy
+
+Two `IntersectionObserver`s watch every section with the viewport as root.
+The near observer uses `rootMargin: 300% 0px`. The far observer uses
+`rootMargin: 600% 0px`. `window-policy.ts` is level-triggered: it records the
+current near and far state of every section from observer entries and derives
+`mounted = inNear ∪ (mounted ∩ inFar) ∪ pinned`. The gap between the two
+margins is hysteresis, so scrolling back and forth across a boundary does not
+thrash, and because the derivation uses recorded state rather than edge events,
+a jump that replaces the set cannot strand a section that is still inside a
+band. `jumpTo(i)` pins `i - 1 .. i + 1` until the observers describe the new
+region. A cap of 16 evicts unpinned sections outside the far band, farthest
+from the focus first.
+
+Mounting fetches the chapter from the session (cached as processed HTML in an
+LRU of 24 entries, so backward scrolling does not reprocess), then sets the
+section's innerHTML through React (`dangerouslySetInnerHTML` on a memoized
+component). Unmounting first records the measured height on the layout model,
+then removes the content. A section is never unmounted while it intersects
+the viewport.
+
+### 7.4 Layout model and compensation
+
+`layout-model.ts` holds two heights per spine index. The true height is
+measured for sections that hold content and estimated as
+`base + chars * pxPerChar` otherwise, where `pxPerChar` starts at a constant
+derived from the typography and becomes the ratio of measured pixels to
+measured characters. The display height is what the placeholder's `style.height`
+gets: the true height within 40 sections of the focus (the section under the
+viewport), and a constant 600 px outside that window. Browsers clamp layout at
+roughly 17.9 million px (Firefox) or 33.5 million px (Chromium, WebKit) and lose
+sub-pixel scroll precision past 8.4 million px. A 1200-chapter book at a large
+font would cross those limits at true scale, and compression keeps the surface
+near a few hundred thousand pixels. Sections with content always display their
+true height. When the focus moves, the model reports which placeholders changed
+and the summed delta of those above the viewport, and the reader applies both
+in the same frame.
+
+Placeholder heights are written only by the reader, never through React props,
+so an estimate update touches a few hundred style attributes and re-renders
+nothing. Re-estimation runs only from the section below the viewport downward
+and only when `pxPerChar` has moved by more than ten percent, so the scrollbar
+does not twitch on every mount.
+
+A single `ResizeObserver` watches every section. Its callback runs after
+layout and before paint. For each content section whose height changed, if the
+section lies entirely above the viewport top the delta joins a running
+adjustment, applied once with `window.scrollBy`. Image loads, font arrival,
+and late reflows flow through this path. Mounts and unmounts are compensated
+synchronously in the layout effect that inserts or removes the content, so a
+remount of a measured chapter (which produces no resize entry) still keeps the
+text still. Images get `width` and `height` attributes from their file headers
+at processing time, so layout reserves their boxes before they decode.
+
+A pending anchor (7.5) is resolved in the layout effect that inserts the target
+section's content, not in the observer, so a target that is already mounted or
+whose height does not change still resolves.
+
+### 7.5 Restoration and navigation
+
+A `pendingAnchor` is `{ location, viewportY }`. It is set by:
+
+- Initial open (from the URL, else saved progress, else `{spine: 0, offset: 0}`,
+  with `viewportY` equal to the top inset).
+- Typography or layout settings change (anchor captured synchronously before
+  the CSS variables change).
+- Window resize (uses the last anchor captured at scroll end, since the layout
+  has already changed when the event fires).
+- TOC, bookmark, search, internal link, `popstate`, and chapter keys.
+
+Navigation to spine `i`: set `pendingAnchor`, call `jumpTo(i)`, and sync the
+mounted set. If the target already has content the anchor resolves at once.
+Otherwise it resolves in the layout effect that inserts the content, scrolling
+by the difference between the anchored character's rect and the recorded
+viewport y. While an anchor is pending, scroll-end capture, URL replacement,
+and progress writes are suppressed, so a half-restored view can never
+overwrite saved progress. Any wheel, touch, or navigation key input abandons
+the pending anchor, so a late resolution never snaps the view back. A 6 s
+timeout falls back to the section top.
+
+If `offset` points past the end of the chapter's text (the book changed, or the
+sanitizer changed), the resolver clamps to the last text node that has a box.
+A trailing spacer of one viewport plus 200 px lets the last line of the book
+reach the anchor inset, so restoring at the end of the book does not regress
+by a screen on each reopen.
+
+### 7.6 Scroll tracking
+
+One passive `scroll` listener schedules a `requestAnimationFrame` callback
+that reads `scrollY` only. It binary searches `tops` to find the current spine
+index and publishes it to the status store if it changed. It resets a 200 ms
+timer. When the timer fires (scroll end) the reader computes the visible
+anchor (5.3), updates the URL with `replaceState`, and hands the location to
+`store/progress.ts`, which debounces writes to 500 ms. On `visibilitychange` to hidden and on `pagehide` the reader captures the
+anchor synchronously (layout is still available) and writes it in the same
+task, so the last scroll before closing a tab is not lost. The "← Library"
+button awaits the same flush before navigating.
+
+No scroll handler reads layout. Section tops come from the layout model.
+
+### 7.7 Memory bound
+
+At most 16 sections are mounted at a time, and typically 3 to 6 for web-novel
+chapter lengths at a 900 px viewport. The processed HTML LRU holds 24
+chapters. Blob URLs are reference-counted from LRU entries and revoked when the
+last chapter that references an image is evicted, and all are revoked on close.
+The worker holds the unzipped book, which is bounded by the book size, and is
+terminated when the reader page unmounts. A book switch remounts the reader
+page (keyed by book id) so no stale session survives.
+
+## 8. Settings
+
+```ts
+interface ReaderSettings {
+  fontFamily: string;          // CSS family list, default "Verdana, sans-serif"
+  fontSize: number;            // px, default 18
+  fontWeight: number;          // 300..700, default 400
+  lineHeight: number;          // unitless, default 1.6
+  letterSpacing: number;       // em, default 0
+  wordSpacing: number;         // em, default 0
+  paragraphSpacing: number;    // em, default 0.9
+  textIndent: number;          // em, default 0
+  textAlign: 'left' | 'justify';
+  hyphenate: boolean;
+  headingScale: number;        // multiplier on heading sizes, default 1
+  maxLineChars: number;        // caps paragraph width in ch, 0 means off
+  columnWidth: number;         // px, default 720. 0 means full width
+  sideMargin: number;          // px, default 24
+  verticalPadding: number;     // px, default 48
+  chapterSpacing: number;      // px between chapters, default 96
+  theme: 'light' | 'dark' | 'sepia' | 'custom';
+  customBackground: string; customText: string; accent: string;
+  showChapterHeadings: boolean;
+  showProgress: boolean;
+  keyboardNavigation: boolean;
+  readingSpeedWpm: number;     // for time remaining, default 250
+  hideScrollbar: boolean;
+  imageDim: number;            // 0 to 1, dims images in dark themes
+}
+```
+
+Settings resolve as `defaults ← global ← per-book`. The panel edits one layer
+at a time with a toggle for "apply to this book only": on means edits write to
+`book:{id}`, off means edits write to the global layer and the per-book layer
+stays. Overridden fields show a marker and a per-field reset, and "Reset this
+book" removes the per-book record. Changes write to the settings store
+immediately and the store writes to Dexie debounced at 300 ms, flushed on
+`visibilitychange` and `pagehide`.
+The reading column maps settings to CSS custom properties in one `style`
+object, so a change is one React render of the column element and one style
+recalculation, with the chapter sections untouched because they are memoized
+on their own props.
+
+The background and text color inputs are always visible, and changing either
+switches the theme to `custom` in the same write, so a reader never has to
+find the Custom swatch first. A row of background presets (paper, cream,
+sepia, mint, slate, dusk, charcoal, black) sets a matching text color with the
+background. Theme colors transition over 220 ms; layout properties never
+transition.
+
+Fonts: the panel lists Verdana, Arial, Helvetica, Inter, system-ui, Georgia,
+Times New Roman, and a free-text field for any installed family. A file input
+accepts `.ttf`, `.otf`, `.woff`, `.woff2`, stores the file in the `fonts`
+table, and registers it with `new FontFace(family, buffer)` at startup and on
+import.
+
+## 9. Interface
+
+Library at `/`: grid of cards with cover (or a generated title tile), title,
+author, percent read, a progress bar, "Continue" and "Remove" actions, an
+import button, and whole-page drag-and-drop with a visible drop state.
+Duplicate imports show a notice and open the existing book.
+
+Reader at `/read/:bookId`: the reading column only. Moving the pointer, tapping,
+or pressing any shortcut shows a translucent top bar for 2.5 s with: back to
+library, book title, chapter title, and buttons for contents, bookmarks,
+search, settings, and fullscreen. Panels open as a right-side drawer over the
+text so the column never reflows. A 2 px progress bar sits at the top edge,
+and a small status line at the bottom right shows chapter progress, book
+percent, and time remaining when `showProgress` is on.
+
+Keyboard: `t` contents, `b` add bookmark, `B` bookmarks list, `/` search,
+`,` settings, `f` fullscreen, `[` and `]` previous and next chapter,
+`Escape` close panel, `u` return to the position before the last jump.
+Native keys (space, arrows, Page Up and Down, Home, End) are untouched.
+
+Return to last position: any jump records the anchor before the jump. A chip
+"Back to where you were" appears for 10 s and `u` triggers it.
+
+Missing book: `/read/{id}` for an id not in the library shows an import prompt
+that keeps the requested `chapter` and `loc`. After import, if the hash
+matches, the reader opens at that location. If it does not match, the page says
+so and offers to open the imported book from its start.
+
+## 10. Testing
+
+Unit (Vitest, jsdom):
+
+- `location.ts`: encode and decode round trips, missing and malformed params.
+- `text-anchor.ts`: offset ↔ node mapping on fixtures with nested inline
+  elements, empty text nodes, and offsets at node boundaries and past the end.
+- `layout-model.ts`: estimates, measurement, prefix sums, compensation deltas
+  for sections above, containing, and below the viewport, typography rescale.
+- `window-policy.ts`: mount and unmount with hysteresis, `jumpTo`.
+- `opf.ts`, `toc.ts`, `container.ts`: parsed against snippets from both
+  fixtures (EPUB 2 with NCX, EPUB 3 with nav).
+- `css-filter.ts`: allowlist, selector scoping, dropped at-rules.
+- `process-chapter.ts`: scripts removed, internal links rewritten, external
+  links marked, images resolved through a fake session.
+- `store/*` with fake-indexeddb: import, duplicate detection, progress save and
+  load, remove cascades.
+
+End-to-end (Playwright, Chromium):
+
+- Import `fixtures/circle-of-inevitability.epub` and scroll through four
+  chapter boundaries forward and two backward with no section ever showing an
+  empty mounted body in the viewport and no scroll position change greater
+  than the wheel delta between frames.
+- Reload at a mid-chapter position and assert the same first visible sentence.
+- Open a copied URL in a new page and assert the same first visible sentence.
+- Change the font size and family and assert the same first visible sentence.
+- Navigate from the TOC and assert the URL `chapter` parameter.
+- Assert the mounted section count never exceeds the far window after
+  scrolling 40 chapters.
+
+## 11. Phases
+
+1. Scaffold, EPUB parsing, worker, storage, library import, reader with
+   continuous scrolling and windowing, typography variables.
+2. Location model, URL sync, progress persistence, restoration, typography
+   anchor preservation.
+3. Settings panel, themes, TOC, bookmarks, search, fonts, missing-book prompt.
+4. Playwright tests on the fixtures, profiling, polish.

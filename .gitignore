@@ -1,0 +1,12 @@
+node_modules/
+dist/
+test-results/
+playwright-report/
+fixtures/*.epub
+.remember/
+.vibe-wise/
+.playwright-mcp/
+*.tsbuildinfo
+/text.
+.wrangler/
+.dev.vars
