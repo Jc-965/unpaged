@@ -136,7 +136,9 @@ pnpm cf:login
 pnpm deploy
 ```
 
-Bindings and variables still live in the Pages project settings.
+Bindings and variables live in the Pages project settings. The repository
+deliberately has no `wrangler.toml`: with one present, Cloudflare takes
+bindings from the file and makes the dashboard fields read-only.
 
 ## 9. Running the API locally
 

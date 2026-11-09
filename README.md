@@ -111,7 +111,7 @@ reader/
 ├── package.json
 ├── playwright.config.ts
 ├── vite.config.ts
-└── tsconfig*.json
+└── tsconfig*.json              App, Node tooling, and Pages Functions projects
 ```
 
 ## Requirements
