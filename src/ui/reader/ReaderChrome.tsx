@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import type { BookRecord, BookStructure, NavTarget } from '../../types.ts';
 import type { BookSession } from '../../epub/book-session.ts';
 import type { ReaderHandle } from '../../reader/Reader.tsx';
@@ -8,6 +8,7 @@ import { useSettings } from '../../store/settings.ts';
 import { navigate } from '../router.ts';
 import { BookmarksPanel } from './BookmarksPanel.tsx';
 import { Drawer } from './Drawer.tsx';
+import { BookmarkIcon, ChevronLeftIcon, ExpandIcon, ListIcon, SearchIcon, SlidersIcon } from './icons.tsx';
 import type { PanelProps } from './panel-types.ts';
 import { SearchPanel } from './SearchPanel.tsx';
 import { SettingsPanel } from './SettingsPanel.tsx';
@@ -26,39 +27,95 @@ interface Props {
 }
 
 const TOOLBAR_HIDE_MS = 2500;
+const PANEL_EXIT_MS = 220;
 const RETURN_CHIP_MS = 10000;
+const TAP_MAX_PX = 10;
+const TAP_MAX_MS = 400;
+/** Scrolls within this window after a book opens do not hide the toolbar, so the restoring scroll leaves it visible. */
+const SCROLL_GRACE_MS = 800;
 
 /**
- * Everything around the text: the auto-hiding top bar, the drawer with its panels, the status bar,
- * keyboard shortcuts, and the "back to where you were" chip after a jump.
+ * Everything around the text: the toolbar, the panel drawer, the status strip, keyboard
+ * shortcuts, and the "back to where you were" chip after a jump.
+ *
+ * Toolbar visibility: scrolling hides it, a mouse movement shows it for a moment, a tap on the
+ * text toggles it on touch screens, and it stays while a panel is open or the pointer rests on it.
  */
 export function ReaderChrome({ book, structure, session, readerRef }: Props) {
   const status = useReaderStatus();
   const settings = useSettings();
   const [panel, setPanel] = useState<Panel | null>(null);
+  const [panelOpen, setPanelOpen] = useState(false);
   const [toolbarVisible, setToolbarVisible] = useState(true);
   const [returnVisible, setReturnVisible] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  // Bumped when the chrome itself writes a bookmark, so an open bookmarks panel reloads its list.
   const [bookmarksVersion, setBookmarksVersion] = useState(0);
+  const hoverRef = useRef(false);
+  const panelRef = useRef<Panel | null>(null);
+  const hideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const exitTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const graceUntil = useRef(0);
+  panelRef.current = panel;
 
-  // Toolbar shows on pointer movement and hides after a pause, unless a panel is open.
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const show = () => {
-      setToolbarVisible(true);
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => setToolbarVisible(false), TOOLBAR_HIDE_MS);
-    };
-    show();
-    window.addEventListener('mousemove', show, { passive: true });
-    window.addEventListener('touchstart', show, { passive: true });
-    return () => {
-      window.removeEventListener('mousemove', show);
-      window.removeEventListener('touchstart', show);
-      if (timer) clearTimeout(timer);
-    };
+  const scheduleHide = useCallback(() => {
+    if (hideTimer.current) clearTimeout(hideTimer.current);
+    hideTimer.current = setTimeout(() => {
+      if (!hoverRef.current && !panelRef.current) setToolbarVisible(false);
+    }, TOOLBAR_HIDE_MS);
   }, []);
+
+  const showToolbar = useCallback(() => {
+    setToolbarVisible(true);
+    scheduleHide();
+  }, [scheduleHide]);
+
+  // The restoring scroll on open must not count as the reader scrolling away.
+  useEffect(() => {
+    if (status.restored) graceUntil.current = performance.now() + SCROLL_GRACE_MS;
+  }, [status.restored]);
+
+  useEffect(() => {
+    graceUntil.current = performance.now() + SCROLL_GRACE_MS;
+    showToolbar();
+    const onPointerMove = (e: PointerEvent) => {
+      if (e.pointerType === 'mouse' && (e.movementX !== 0 || e.movementY !== 0)) showToolbar();
+    };
+    const onScroll = () => {
+      if (hoverRef.current || panelRef.current) return;
+      if (performance.now() < graceUntil.current) return;
+      if (hideTimer.current) clearTimeout(hideTimer.current);
+      setToolbarVisible(false);
+    };
+    // A short, still touch on the text toggles the toolbar. Links, buttons, and selections are left alone.
+    let tapStart: { x: number; y: number; t: number } | null = null;
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') return;
+      tapStart = { x: e.clientX, y: e.clientY, t: performance.now() };
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch' || !tapStart) return;
+      const start = tapStart;
+      tapStart = null;
+      if (panelRef.current) return;
+      if (Math.hypot(e.clientX - start.x, e.clientY - start.y) > TAP_MAX_PX || performance.now() - start.t > TAP_MAX_MS) return;
+      const target = e.target as Element | null;
+      if (!target || target.closest('a, button, input, select, textarea, [role="dialog"], .chrome-overlay')) return;
+      if (window.getSelection()?.toString()) return;
+      if (hideTimer.current) clearTimeout(hideTimer.current);
+      setToolbarVisible((v) => !v);
+    };
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('pointerdown', onPointerDown, { passive: true });
+    window.addEventListener('pointerup', onPointerUp, { passive: true });
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointerup', onPointerUp);
+      if (hideTimer.current) clearTimeout(hideTimer.current);
+    };
+  }, [showToolbar]);
 
   // The return chip appears for a while after each jump.
   useEffect(() => {
@@ -73,6 +130,39 @@ export function ReaderChrome({ book, structure, session, readerRef }: Props) {
     const timer = setTimeout(() => setToast(null), 2200);
     return () => clearTimeout(timer);
   }, [toast]);
+
+  const openPanel = useCallback((p: Panel) => {
+    if (exitTimer.current) {
+      clearTimeout(exitTimer.current);
+      exitTimer.current = undefined;
+    }
+    setPanel(p);
+    setPanelOpen(true);
+    setToolbarVisible(true);
+  }, []);
+
+  const closePanel = useCallback(() => {
+    if (!panelRef.current) return;
+    setPanelOpen(false);
+    if (exitTimer.current) clearTimeout(exitTimer.current);
+    exitTimer.current = setTimeout(() => {
+      exitTimer.current = undefined;
+      setPanel(null);
+    }, PANEL_EXIT_MS);
+    scheduleHide();
+  }, [scheduleHide]);
+
+  const togglePanel = useCallback(
+    (p: Panel) => {
+      if (panelRef.current === p && panelOpen) closePanel();
+      else openPanel(p);
+    },
+    [closePanel, openPanel, panelOpen],
+  );
+
+  useEffect(() => () => {
+    if (exitTimer.current) clearTimeout(exitTimer.current);
+  }, []);
 
   const onNavigate = useCallback(
     (target: NavTarget) => {
@@ -102,6 +192,7 @@ export function ReaderChrome({ book, structure, session, readerRef }: Props) {
     navigate('/');
   }, [readerRef]);
 
+  const canFullscreen = typeof (document.documentElement as { requestFullscreen?: unknown }).requestFullscreen === 'function';
   const toggleFullscreen = useCallback(() => {
     if (document.fullscreenElement) void document.exitFullscreen();
     else void document.documentElement.requestFullscreen?.();
@@ -114,29 +205,28 @@ export function ReaderChrome({ book, structure, session, readerRef }: Props) {
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
         if (e.key === 'Escape') {
           target.blur();
-          setPanel(null);
+          closePanel();
         }
         return;
       }
       if (e.key === 'Escape') {
-        setPanel(null);
+        closePanel();
         return;
       }
       if (!settings.keyboardNavigation) return;
       const reader = readerRef.current;
-      const toggle = (p: Panel) => setPanel((cur) => (cur === p ? null : p));
       switch (e.key) {
         case 't':
-          toggle('toc');
+          togglePanel('toc');
           break;
         case ',':
-          toggle('settings');
+          togglePanel('settings');
           break;
         case 'B':
-          toggle('bookmarks');
+          togglePanel('bookmarks');
           break;
         case '/':
-          toggle('search');
+          togglePanel('search');
           break;
         case 'b':
           void toggleBookmark();
@@ -160,11 +250,9 @@ export function ReaderChrome({ book, structure, session, readerRef }: Props) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [readerRef, settings.keyboardNavigation, status.spine, toggleBookmark, toggleFullscreen]);
+  }, [closePanel, readerRef, settings.keyboardNavigation, status.spine, togglePanel, toggleBookmark, toggleFullscreen]);
 
   const chapterTitle = structure.spine[status.spine]?.title ?? `Section ${status.spine + 1}`;
-  // iPhone Safari has no element fullscreen, so the button is hidden there.
-  const canFullscreen = typeof (document.documentElement as { requestFullscreen?: unknown }).requestFullscreen === 'function';
   const barVisible = toolbarVisible || panel !== null;
 
   const panelProps: PanelProps = {
@@ -175,62 +263,69 @@ export function ReaderChrome({ book, structure, session, readerRef }: Props) {
     currentSpine: status.spine,
     current: status.location,
     onNavigate,
-    onClose: () => setPanel(null),
+    onClose: closePanel,
   };
 
-  const iconButton = (label: string, key: string, p: Panel) => (
+  const toolButton = (label: string, key: string, icon: ReactNode, p: Panel) => (
     <button
       type="button"
       title={`${label} (${key})`}
       aria-label={label}
-      aria-pressed={panel === p}
-      onClick={() => setPanel((cur) => (cur === p ? null : p))}
-      className="rounded px-2 py-1 text-sm hover:underline"
-      style={{ color: panel === p ? 'var(--accent)' : 'inherit' }}
+      aria-pressed={panel === p && panelOpen}
+      onClick={() => togglePanel(p)}
+      className="toolbar-button"
+      style={{ color: panel === p && panelOpen ? 'var(--accent)' : 'inherit' }}
     >
-      {label}
+      {icon}
+      <span className="toolbar-label">{label}</span>
     </button>
   );
 
   return (
     <>
       <div
-        className="chrome-overlay reader-toolbar fixed inset-x-0 top-0 z-30 flex items-center gap-2 px-3 py-2 text-sm transition-opacity duration-200"
-        style={{
-          background: 'color-mix(in srgb, var(--bg) 90%, transparent)',
-          backdropFilter: 'blur(8px)',
-          opacity: barVisible ? 1 : 0,
-          visibility: barVisible ? 'visible' : 'hidden',
+        className={`chrome-overlay reader-toolbar${barVisible ? '' : ' reader-toolbar-hidden'}`}
+        inert={!barVisible}
+        onMouseEnter={() => {
+          hoverRef.current = true;
+        }}
+        onMouseLeave={() => {
+          hoverRef.current = false;
+          scheduleHide();
         }}
       >
-        <button type="button" className="rounded px-2 py-1 hover:underline" onClick={() => void leaveToLibrary()}>
-          ← Library
+        <button type="button" className="toolbar-button" aria-label="Library" title="Back to the library" onClick={() => void leaveToLibrary()}>
+          <ChevronLeftIcon />
+          <span className="toolbar-label">Library</span>
         </button>
-        <span className="min-w-0 truncate font-medium">{book.title}</span>
-        <span className="min-w-0 flex-1 truncate" style={{ color: 'var(--muted)' }}>
-          {chapterTitle}
-        </span>
-        {iconButton('Contents', 't', 'toc')}
-        {iconButton('Bookmarks', 'B', 'bookmarks')}
-        {iconButton('Search', '/', 'search')}
-        {iconButton('Settings', ',', 'settings')}
+        <div className="toolbar-titles">
+          <span className="truncate font-medium">{book.title}</span>
+          <span className="toolbar-chapter truncate" style={{ color: 'var(--muted)' }}>
+            {chapterTitle}
+          </span>
+        </div>
+        {toolButton('Contents', 't', <ListIcon />, 'toc')}
+        {toolButton('Bookmarks', 'B', <BookmarkIcon />, 'bookmarks')}
+        {toolButton('Search', '/', <SearchIcon />, 'search')}
+        {toolButton('Settings', ',', <SlidersIcon />, 'settings')}
         {canFullscreen && (
-          <button type="button" title="Fullscreen (f)" aria-label="Fullscreen" onClick={toggleFullscreen} className="rounded px-2 py-1 text-sm hover:underline">
-            Fullscreen
+          <button type="button" title="Fullscreen (f)" aria-label="Fullscreen" onClick={toggleFullscreen} className="toolbar-button">
+            <ExpandIcon />
+            <span className="toolbar-label">Fullscreen</span>
           </button>
         )}
       </div>
 
       {settings.showProgress && (
         <div className="chrome-overlay fixed inset-x-0 top-0 z-40 h-0.5" style={{ background: 'color-mix(in srgb, var(--fg) 10%, transparent)' }}>
-          <div className="h-full transition-[width] duration-300" style={{ width: `${status.percent}%`, background: 'var(--accent)' }} />
+          <div className="h-full" style={{ width: `${status.percent}%`, background: 'var(--accent)' }} />
         </div>
       )}
 
       {settings.showProgress && <StatusBar book={book} structure={structure} />}
 
       {returnVisible && status.returnPoint && (
-        <div className="chrome-overlay fixed bottom-4 left-1/2 z-30 -translate-x-1/2">
+        <div className="chrome-overlay fixed bottom-10 left-1/2 z-30 -translate-x-1/2">
           <button
             type="button"
             onClick={() => readerRef.current?.returnToPrevious()}
@@ -243,13 +338,13 @@ export function ReaderChrome({ book, structure, session, readerRef }: Props) {
       )}
 
       {toast && (
-        <div role="status" className="chrome-overlay fixed top-12 left-1/2 z-30 -translate-x-1/2 rounded-full border px-3 py-1 text-xs shadow" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
+        <div role="status" className="chrome-overlay fixed top-14 left-1/2 z-30 -translate-x-1/2 rounded-full border px-3 py-1 text-xs shadow" style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}>
           {toast}
         </div>
       )}
 
       {panel && (
-        <Drawer title={PANEL_TITLES[panel]} onClose={() => setPanel(null)}>
+        <Drawer title={PANEL_TITLES[panel]} open={panelOpen} dim={panel !== 'settings'} onClose={closePanel}>
           {panel === 'toc' && <TocPanel {...panelProps} />}
           {panel === 'settings' && <SettingsPanel {...panelProps} />}
           {panel === 'bookmarks' && <BookmarksPanel key={bookmarksVersion} {...panelProps} />}

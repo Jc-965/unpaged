@@ -1,17 +1,17 @@
 import { expect, test } from '@playwright/test';
-import { FIXTURE, firstVisibleText, importBook, waitForLocationUrl, wheelThrough } from './helpers.ts';
+import { FIXTURE, currentLocation, firstVisibleText, importBook, waitForProgressWrite, waitForReady, wheelThrough } from './helpers.ts';
 
 test.describe('library', () => {
   test('saves progress, shows it on the card, and Continue reading returns to the same line', async ({ page }) => {
     await importBook(page);
     await wheelThrough(page, 35, 800);
-    await waitForLocationUrl(page);
     const line = await firstVisibleText(page);
-    const url = page.url();
+    const where = await currentLocation(page);
 
     // Leave through the toolbar, which flushes the position before navigating.
-    await page.mouse.move(400, 10);
-    await page.getByRole('button', { name: '← Library' }).click();
+    await page.mouse.move(400, 300);
+    await page.mouse.move(420, 320);
+    await page.getByRole('button', { name: 'Library' }).click();
     await page.waitForSelector('button[aria-label^="Open"]');
     const card = page.locator('li').first();
     await expect(card.getByText(/% · .* · today/)).toBeVisible();
@@ -19,17 +19,16 @@ test.describe('library', () => {
 
     await card.getByRole('button', { name: 'Continue reading' }).click();
     await page.waitForSelector('.chapter-body');
-    await waitForLocationUrl(page);
+    await waitForReady(page);
     await page.waitForTimeout(500);
-    expect(page.url()).toBe(url);
+    expect(await currentLocation(page)).toEqual(where);
     expect(await firstVisibleText(page)).toBe(line);
   });
 
   test('progress survives a full page reload of the library', async ({ page }) => {
     await importBook(page);
     await wheelThrough(page, 20, 800);
-    await waitForLocationUrl(page);
-    await page.waitForTimeout(800);
+    await waitForProgressWrite(page);
     const line = await firstVisibleText(page);
 
     await page.goto('/');
@@ -37,7 +36,7 @@ test.describe('library', () => {
     await page.waitForSelector('button[aria-label^="Open"]');
     await page.getByRole('button', { name: 'Continue reading' }).click();
     await page.waitForSelector('.chapter-body');
-    await waitForLocationUrl(page);
+    await waitForReady(page);
     await page.waitForTimeout(500);
     expect(await firstVisibleText(page)).toBe(line);
   });
@@ -45,9 +44,8 @@ test.describe('library', () => {
   test('importing the same file again does not create a second book or lose progress', async ({ page }) => {
     await importBook(page);
     await wheelThrough(page, 20, 800);
-    await waitForLocationUrl(page);
-    await page.waitForTimeout(800);
-    const url = page.url();
+    await waitForProgressWrite(page);
+    const line = await firstVisibleText(page);
 
     await page.goto('/');
     await page.waitForSelector('button[aria-label^="Open"]');
@@ -57,9 +55,9 @@ test.describe('library', () => {
 
     await page.getByRole('button', { name: 'Continue reading' }).first().click();
     await page.waitForSelector('.chapter-body');
-    await waitForLocationUrl(page);
+    await waitForReady(page);
     await page.waitForTimeout(400);
-    expect(page.url()).toBe(url);
+    expect(await firstVisibleText(page)).toBe(line);
   });
 
   test('removing a book deletes it from the library', async ({ page }) => {

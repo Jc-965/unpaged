@@ -40,11 +40,13 @@ another device pulls the books and positions it does not have yet.
 A reading position is a spine index plus a character offset into that
 chapter's rendered text, which survives any change of font, size, width, or
 window. At the end of every scroll the reader samples the first visible line,
-converts it to an offset, writes it to the URL with `history.replaceState`,
-and saves it to IndexedDB after a short debounce. Opening a book, following a
-deep link, changing typography, and resizing the window all restore a position
-by resolving the offset against the rendered DOM and scrolling by the exact
-difference, before the frame paints.
+converts it to an offset, and saves it to IndexedDB after a short debounce.
+The address stays `/read/{bookId}` while reading; the position is written to
+history state and to the sync API when the page hides, the tab closes, or the
+reader returns to the library. Opening a book, following a deep link, changing
+typography, and resizing the window all restore a position by resolving the
+offset against the rendered DOM and scrolling by the exact difference, before
+the frame paints.
 
 ## Project structure
 
@@ -177,14 +179,14 @@ pnpm preview
 | Route | Meaning |
 |---|---|
 | `/` | The library |
-| `/read/{bookId}` | Resume the book at its saved position |
-| `/read/{bookId}?chapter=N&loc=M` | Spine item N at character offset M |
-| `/read/{bookId}?chapter=N&frag=id` | Spine item N at the element with that id |
+| `/read/{bookId}` | Resume the book at its saved position (the address shown while reading) |
+| `/read/{bookId}?chapter=N&loc=M` | Open spine item N at character offset M |
+| `/read/{bookId}?chapter=N&frag=id` | Open spine item N at the element with that id |
 
-The URL updates as the reader scrolls. Copying it and opening it in another tab
-of the same browser profile returns to the same line. Opening it in a browser
-that does not have the book shows an import prompt and resumes the requested
-position once the same file is imported.
+The address does not change while reading. A link with a position is honoured
+when opened and then replaced with the bare form. Opening such a link in a
+browser that does not have the book shows an import prompt and resumes the
+requested position once the same file is imported.
 
 | Key | Action |
 |---|---|
@@ -231,7 +233,7 @@ pnpm test:e2e
 ```
 
 ```
-  23 passed (1.5m)
+  24 passed (1.6m)
 ```
 
 The suites assert that no placeholder ever fills the viewport while scrolling
@@ -269,9 +271,10 @@ writes the progress table.
 reader: any static host that serves `index.html` for `/read/*` paths and uses
 HTTPS will do.
 
-For a private site that syncs books and progress between a phone and a Mac,
-the repository also contains a small sync API that stores everything in
-Workers KV behind Cloudflare Access. `worker/index.ts` and `wrangler.jsonc`
+For a private site that syncs books, progress, and bookmarks between a phone
+and a Mac (reading settings stay per device, since a phone and a Mac want
+different sizes), the repository also contains a small sync API that stores
+everything in Workers KV behind Cloudflare Access. `worker/index.ts` and `wrangler.jsonc`
 deploy it as a Cloudflare Worker with the built app as static assets, and
 `functions/api/` exposes the same API as Pages Functions for a Pages project.
 [docs/deploy.md](docs/deploy.md) describes the live deployment. When the API

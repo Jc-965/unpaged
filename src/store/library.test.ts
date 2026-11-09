@@ -34,6 +34,15 @@ describe.skipIf(!hasFixture('authors-pov.epub'))('library', () => {
     expect((await db.files.get(first.book.id))!.data.byteLength).toBe(4607122);
   }, 30_000);
 
+  it('stores the file for a book that exists without one, as after a pull from another device', async () => {
+    const { book } = await importEpub(file());
+    await db.files.delete(book.id);
+    expect(await db.files.get(book.id)).toBeUndefined();
+    const again = await importEpub(file());
+    expect(again.duplicate).toBe(true);
+    expect((await db.files.get(book.id))!.data.byteLength).toBe(4607122);
+  }, 30_000);
+
   it('removes a book and its dependents', async () => {
     const { book } = await importEpub(file());
     await db.progress.put({ bookId: book.id, spine: 3, offset: 10, percent: 1, updatedAt: 1 });

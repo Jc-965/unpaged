@@ -28,7 +28,7 @@ const NEAR_MARGIN = '300% 0px';
 const FAR_MARGIN = '600% 0px';
 const PENDING_TIMEOUT_MS = 6000;
 const SCROLL_END_MS = 200;
-const CAPTURE_INTERVAL_MS = 1000;
+const STATUS_INTERVAL_MS = 250;
 const NAV_KEYS = new Set([' ', 'PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End']);
 
 export interface ReaderHandle {
@@ -156,18 +156,31 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
     [progressBook],
   );
 
+  /**
+   * History entries carry the position in `history.state` while the address stays `/read/{id}`.
+   * The address therefore never changes while reading, Back and Forward still return to exact
+   * positions, and a reload resumes from saved progress. Pasted deep links are honoured on load.
+   */
   const writeUrl = useCallback(
     (loc: Location, mode: 'replace' | 'push') => {
-      const url = buildReaderUrl(book.id, loc);
+      const url = buildReaderUrl(book.id);
       try {
         if (mode === 'push') pushUrlSilently(url, loc);
         else replaceUrlSilently(url, loc);
       } catch {
-        // Safari rate limits history updates. The next capture retries.
+        // Safari rate limits history updates. The next write retries.
       }
     },
     [book.id],
   );
+
+  /** Data attributes on the column mirror the position without touching the address bar. */
+  const exposeLocation = useCallback((loc: Location) => {
+    const el = columnRef.current;
+    if (!el) return;
+    el.dataset.spine = String(loc.spine);
+    el.dataset.offset = String(loc.offset);
+  }, []);
 
   const persist = useCallback(
     (anchor: VisibleAnchor) => {
@@ -195,11 +208,17 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
     });
     if (!anchor || !layout.isMeasured(anchor.location.spine)) return undefined;
     lastAnchor.current = anchor;
-    writeUrl(anchor.location, 'replace');
+    exposeLocation(anchor.location);
     publishLocation(anchor.location);
     persist(anchor);
     return anchor;
-  }, [bodyFor, clampIndex, layout, persist, publishLocation, writeUrl]);
+  }, [bodyFor, clampIndex, exposeLocation, layout, persist, publishLocation]);
+
+  /** Records the current position in history.state. Called when the page hides or the reader leaves. */
+  const commitUrl = useCallback(() => {
+    const loc = lastAnchor.current?.location;
+    if (loc) writeUrl(loc, 'replace');
+  }, [writeUrl]);
 
   /** Writes display heights for placeholders. Sections with content size themselves. */
   const applyPlaceholderHeights = useCallback((changes: HeightChange[]) => {
@@ -297,6 +316,8 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       lastAnchor.current = anchor;
       restoredRef.current = true;
       writeUrl(loc, 'replace');
+      exposeLocation(loc);
+      if (columnRef.current) columnRef.current.dataset.ready = 'true';
       publishLocation(loc);
       publishStatus({ restored: true });
       if (!pending.initial) persist(anchor);
@@ -306,7 +327,7 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       if (moved.delta !== 0) window.scrollBy(0, moved.delta);
       applyReestimate();
     },
-    [applyPlaceholderHeights, applyReestimate, bodyFor, computeOrigin, layout, persist, publishLocation, relativeScrollY, writeUrl],
+    [applyPlaceholderHeights, applyReestimate, bodyFor, computeOrigin, exposeLocation, layout, persist, publishLocation, relativeScrollY, writeUrl],
   );
 
   const applyHeightChanges = useCallback(
@@ -345,6 +366,7 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
     clearTimeout(pending.timer);
     pendingRef.current = null;
     restoredRef.current = true;
+    if (columnRef.current) columnRef.current.dataset.ready = 'true';
     publishStatus({ restored: true });
   }, []);
 
@@ -374,15 +396,17 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
         const current = lastAnchor.current?.location ?? null;
         returnPoint.current = current;
         publishStatus({ returnPoint: current ?? undefined });
+        // The entry being left gets the position the reader is leaving from, so Back returns there.
+        commitUrl();
         try {
-          pushUrlSilently(buildReaderUrl(book.id, target), target);
+          pushUrlSilently(buildReaderUrl(book.id), target);
         } catch {
           // Rate limited. The jump still happens.
         }
       }
       goTo(target);
     },
-    [book.id, goTo],
+    [book.id, commitUrl, goTo],
   );
 
   useImperativeHandle(
@@ -397,10 +421,11 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       currentSnippet: () => lastAnchor.current?.snippet ?? '',
       flush: async () => {
         capture();
+        commitUrl();
         await flushProgress({ immediate: true });
       },
     }),
-    [capture, navigateTo],
+    [capture, commitUrl, navigateTo],
   );
 
   /* ---------- section registration and observers ---------- */
@@ -505,43 +530,49 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
   useEffect(() => {
     let raf = 0;
     let endTimer: ReturnType<typeof setTimeout> | undefined;
-    let lastCapture = 0;
-    let lastFraction = 0;
+    let lastStatus = 0;
     let lastSpine = -1;
 
+    const publish = (i: number) => {
+      const fraction = Math.max(0, Math.min(1, (relativeScrollY() - layout.top(i)) / Math.max(1, layout.height(i))));
+      publishStatus({ spine: i, chapterFraction: fraction });
+    };
+
+    // Per frame: only cheap bookkeeping. Nothing here touches the DOM or the scroll position,
+    // because a programmatic scroll during a touch fling ends the fling on iOS.
     const frame = () => {
       raf = 0;
-      const rel = relativeScrollY();
-      const i = clampIndex(layout.indexAtY(rel));
-      const now = performance.now();
+      const i = clampIndex(layout.indexAtY(relativeScrollY()));
       if (i !== lastSpine) {
         lastSpine = i;
         policy.setFocus(i);
         session.prefetch(i + 1);
         session.prefetch(i + 2);
-        if (!pendingRef.current) {
-          const moved = layout.setFocus(i, rel);
-          applyPlaceholderHeights(moved.changes);
-          if (moved.delta !== 0) window.scrollBy(0, moved.delta);
-        }
       }
-      const fraction = Math.max(0, Math.min(1, (relativeScrollY() - layout.top(i)) / Math.max(1, layout.height(i))));
-      if (now - lastFraction > 120) {
-        lastFraction = now;
-        publishStatus({ spine: i, chapterFraction: fraction });
-      }
-      if (now - lastCapture > CAPTURE_INTERVAL_MS) {
-        lastCapture = now;
-        capture();
+      const now = performance.now();
+      if (now - lastStatus > STATUS_INTERVAL_MS) {
+        lastStatus = now;
+        publish(i);
       }
     };
+
+    // At scroll end: move the estimate window, then record the position.
+    const onScrollEnd = () => {
+      const rel = relativeScrollY();
+      const i = clampIndex(layout.indexAtY(rel));
+      if (!pendingRef.current) {
+        const moved = layout.setFocus(i, rel);
+        applyPlaceholderHeights(moved.changes);
+        if (moved.delta !== 0) window.scrollBy(0, moved.delta);
+      }
+      publish(i);
+      capture();
+    };
+
     const onScroll = () => {
       if (!raf) raf = requestAnimationFrame(frame);
       if (endTimer) clearTimeout(endTimer);
-      endTimer = setTimeout(() => {
-        lastCapture = performance.now();
-        capture();
-      }, SCROLL_END_MS);
+      endTimer = setTimeout(onScrollEnd, SCROLL_END_MS);
     };
     // Any user scroll input abandons a pending jump so the reader never snaps back later.
     const onUserScroll = () => cancelPending();
@@ -637,6 +668,7 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
     const onHide = () => {
       if (document.visibilityState !== 'hidden') return;
       capture();
+      commitUrl();
       void flushProgress({ immediate: true });
     };
     document.addEventListener('visibilitychange', onHide);
@@ -647,7 +679,7 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       capture();
       void flushProgress({ immediate: true });
     };
-  }, [capture]);
+  }, [capture, commitUrl]);
 
   const onClick = useCallback(
     (e: React.MouseEvent) => {

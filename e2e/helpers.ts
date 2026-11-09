@@ -13,9 +13,27 @@ export async function importBook(page: Page, file = FIXTURE): Promise<string> {
   await page.waitForSelector('button[aria-label^="Open"]', { timeout: 60_000 });
   await page.click('button[aria-label^="Open"]');
   await page.waitForSelector('.chapter-body');
-  await page.waitForFunction(() => /chapter=\d+&loc=\d+/.test(location.search));
+  await waitForReady(page);
   const id = await page.evaluate(() => location.pathname.split('/')[2]);
   return id!;
+}
+
+/** Resolves once the reader has restored its initial position. */
+export async function waitForReady(page: Page): Promise<void> {
+  await page.waitForSelector('main.reading-column[data-ready="true"]', { state: 'attached' });
+}
+
+/** The position the reader last recorded, from the column's data attributes. */
+export async function currentLocation(page: Page): Promise<{ spine: number; offset: number }> {
+  return page.evaluate(() => {
+    const main = document.querySelector<HTMLElement>('main.reading-column')!;
+    return { spine: Number(main.dataset.spine), offset: Number(main.dataset.offset) };
+  });
+}
+
+/** The reader writes progress 500 ms after the last scroll-end capture. */
+export async function waitForProgressWrite(page: Page): Promise<void> {
+  await page.waitForTimeout(900);
 }
 
 export interface ViewProbe {
@@ -84,6 +102,7 @@ export async function wheelThrough(page: Page, steps: number, delta: number): Pr
   await page.waitForTimeout(500);
 }
 
+/** Kept for older specs: the address no longer changes while reading, so this only waits for readiness. */
 export async function waitForLocationUrl(page: Page): Promise<void> {
-  await page.waitForFunction(() => /chapter=\d+&loc=\d+/.test(location.search));
+  await waitForReady(page);
 }

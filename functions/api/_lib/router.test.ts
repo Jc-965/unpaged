@@ -69,19 +69,12 @@ describe('sync router', () => {
     expect((await handle(req(`/api/progress/${ID_A}`, jsonInit('PUT', { ...older, bookId: ID_B })), e, allow)).status).toBe(400);
   });
 
-  it('stores bookmarks and settings with newer-wins on settings', async () => {
+  it('stores bookmarks per book and has no settings routes', async () => {
     const e = env();
     await handle(req(`/api/bookmarks/${ID_A}`, jsonInit('PUT', [{ spine: 1, offset: 2, snippet: 's', createdAt: 1 }])), e, allow);
     expect(await (await handle(req(`/api/bookmarks/${ID_A}`), e, allow)).json()).toHaveLength(1);
     expect(await (await handle(req(`/api/bookmarks/${ID_B}`), e, allow)).json()).toEqual([]);
-
-    await handle(req('/api/settings/global', jsonInit('PUT', { value: { fontSize: 20 }, updatedAt: 10 })), e, allow);
-    await handle(req('/api/settings/global', jsonInit('PUT', { value: { fontSize: 14 }, updatedAt: 5 })), e, allow);
-    await handle(req(`/api/settings/book:${ID_A}`, jsonInit('PUT', { value: { theme: 'dark' }, updatedAt: 7 })), e, allow);
-    const all = await read(await handle(req('/api/settings'), e, allow));
-    expect(all.global).toEqual({ value: { fontSize: 20 }, updatedAt: 10 });
-    expect(all[`book:${ID_A}`]).toEqual({ value: { theme: 'dark' }, updatedAt: 7 });
-    expect((await handle(req('/api/settings/evil', jsonInit('PUT', { value: {} })), e, allow)).status).toBe(400);
+    expect((await handle(req('/api/settings'), e, allow)).status).toBe(404);
   });
 
   it('rejects bad ids, unknown routes, wrong methods, and oversized uploads', async () => {

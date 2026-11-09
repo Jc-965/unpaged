@@ -24,7 +24,7 @@ Cloudflare Worker          wrangler.jsonc: worker/index.ts plus dist/ as
         ▼
 Workers KV                 Namespace reader-books, bound as BOOKS. Holds
                            each EPUB, its metadata and cover, progress,
-                           bookmarks, and settings.
+                           and bookmarks. Reading settings stay per device.
 ```
 
 The app works without the API (it then says "stored in this browser only").

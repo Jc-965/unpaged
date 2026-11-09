@@ -37,7 +37,12 @@ export async function importEpub(file: File | Blob): Promise<ImportResult> {
   const buffer = await file.arrayBuffer();
   const id = await hashBuffer(buffer);
   const existing = await db.books.get(id);
-  if (existing) return { book: existing, duplicate: true };
+  if (existing) {
+    // A book pulled from another device has its card but not its bytes. Importing the same file
+    // here stores them, so the reader does not have to download what the user already has.
+    if (!(await db.files.get(id))) await db.files.put({ bookId: id, data: buffer.slice(0) });
+    return { book: existing, duplicate: true };
+  }
 
   // The worker takes ownership of the buffer, so the file record is written from a copy.
   const data = buffer.slice(0);

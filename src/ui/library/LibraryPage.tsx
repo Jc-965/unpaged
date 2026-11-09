@@ -106,7 +106,7 @@ export function LibraryPage() {
       onDragEnter={onDragEnter}
       onDragLeave={onDragLeave}
     >
-      <header className="mx-auto flex max-w-6xl items-end justify-between gap-4 px-6 pt-12 pb-6">
+      <header className="mx-auto flex max-w-6xl items-end justify-between gap-4 px-5 pt-10 pb-6 sm:px-6 sm:pt-12">
         <div>
           <h1 className="text-3xl font-semibold tracking-tight">Library</h1>
           <p className="mt-1 flex flex-wrap items-center gap-x-3 text-sm" style={{ color: 'var(--muted)' }}>
@@ -130,7 +130,7 @@ export function LibraryPage() {
             type="button"
             onClick={() => inputRef.current?.click()}
             disabled={importing !== null}
-            className="rounded-md px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
+            className="rounded-md px-4 py-2 text-sm font-medium whitespace-nowrap text-white disabled:opacity-60"
             style={{ background: 'var(--accent)' }}
           >
             {importing ? `Importing ${importing}…` : 'Import EPUB'}
@@ -160,7 +160,7 @@ export function LibraryPage() {
         </div>
       )}
 
-      <main className="mx-auto max-w-6xl px-6 py-6">
+      <main className="mx-auto max-w-6xl px-5 py-6 sm:px-6">
         {loading ? null : books.length === 0 ? (
           <button
             type="button"
@@ -174,7 +174,7 @@ export function LibraryPage() {
             </span>
           </button>
         ) : (
-          <ul className="grid grid-cols-2 gap-6 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+          <ul className="grid grid-cols-2 gap-x-4 gap-y-7 sm:grid-cols-3 sm:gap-6 md:grid-cols-4 lg:grid-cols-5">
             {books.map((book) => (
               <li key={book.id}>
                 <BookCard

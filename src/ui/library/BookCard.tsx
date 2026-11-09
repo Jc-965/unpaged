@@ -64,11 +64,11 @@ export function BookCard({ book, progress, onOpen, onRemove }: Props) {
             : `${book.spineCount} sections · not started`}
         </div>
       </div>
-      <div className="mt-2 flex items-center justify-between gap-2">
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
         <button
           type="button"
           onClick={onOpen}
-          className="rounded-md px-3 py-1.5 text-xs font-medium text-white"
+          className="rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap text-white"
           style={{ background: 'var(--accent)' }}
         >
           {started ? 'Continue reading' : 'Start reading'}
@@ -76,7 +76,7 @@ export function BookCard({ book, progress, onOpen, onRemove }: Props) {
         <button
           type="button"
           onClick={onRemove}
-          className="rounded px-2 py-1 text-xs opacity-0 transition-opacity group-hover:opacity-70 hover:!opacity-100 focus:opacity-100"
+          className="card-remove rounded px-2 py-1 text-xs opacity-0 transition-opacity group-hover:opacity-70 hover:!opacity-100 focus:opacity-100"
           aria-label={`Remove ${book.title}`}
         >
           Remove

@@ -43,9 +43,8 @@ export function navigate(url: string, opts: { replace?: boolean; state?: unknown
   publish();
 }
 
-/** Replaces the URL without notifying React subscribers. Used for scroll-driven updates. */
+/** Replaces the current entry's URL and state without notifying React subscribers. */
 export function replaceUrlSilently(url: string, state?: unknown): void {
-  if (window.location.pathname + window.location.search === url) return;
   history.replaceState(state ?? history.state, '', url);
   current = read();
 }

@@ -177,32 +177,36 @@ anyway, and resolving a CFI requires the same TreeWalker work as resolving an
 offset. The offset is shorter in a URL and simpler to test. The URL format
 leaves room to add a `cfi` parameter later.
 
-### 5.2 URL and navigation targets
+### 5.2 URL, history, and navigation targets
 
 ```
+/read/{bookId}
 /read/{bookId}?chapter={spine}&loc={offset}
 /read/{bookId}?chapter={spine}&frag={elementId}
 ```
 
-`chapter` is the 0-based spine index. `loc` is the offset. Both are optional.
-Without them the reader resumes the saved progress, or the start of the book.
+The address shown while reading is the bare form. A pasted link with `chapter`
+and `loc` (or `frag`) is honoured on load and then replaced with the bare
+form, so the address bar never changes while the reader scrolls. The position
+travels in `history.state` instead: every push and replace stores
+`{ spine, offset }` there, Back and Forward read it on `popstate`, and a
+reload resumes from saved progress. The reading position is saved to
+IndexedDB at scroll end (debounced) and written to history state and the sync
+API when the page hides, when the tab closes, and when the reader leaves to
+the library. Nothing about the position is written during scrolling except
+the local save.
 
-Navigation inside the reader uses a `NavTarget`: `{ spine, offset? , fragment?,
-match? }`. A TOC entry or internal link carries a fragment, a search hit carries
-`match: { query, occurrence }`, and either becomes an offset only after the
-target chapter is rendered. The history entry is pushed at click time with the
-fragment form of the URL and replaced with the offset form once resolved, so
-Back always returns to a precise position. `history.state` carries the target
-too and is preferred over the URL on `popstate`.
+Navigation inside the reader uses a `NavTarget`: `{ spine, offset?, fragment?,
+match? }`. A TOC entry or internal link carries a fragment, a search hit
+carries `match: { query, occurrence }`, and either becomes an offset only
+after the target chapter is rendered. The history entry is pushed at click
+time and its state replaced with the resolved offset once known.
 
-Scrolling updates the URL with `history.replaceState`, at scroll end (200 ms
-of no scroll events) and at most every 1000 ms during a long scroll. The
-resolved location is also written as soon as the initial restore completes, so
-a bare `/read/{id}` never stays bare. Explicit navigation uses
-`history.pushState`. `popstate` navigates within the open reader without
-remounting it. `history.scrollRestoration` is set to `manual` while the reader
-is mounted, so the browser never restores a stale pixel offset over the anchor.
-History calls are wrapped in try/catch because Safari rate-limits them.
+`history.scrollRestoration` is set to `manual` while the reader is mounted,
+so the browser never restores a stale pixel offset over the anchor. History
+calls are wrapped in try/catch because Safari rate-limits them. The column
+element carries `data-spine` and `data-offset` attributes mirroring the last
+recorded position, which the end-to-end tests read.
 
 ### 5.3 Finding the visible anchor
 
@@ -455,9 +459,11 @@ by a screen on each reopen.
 
 One passive `scroll` listener schedules a `requestAnimationFrame` callback
 that reads `scrollY` only. It binary searches `tops` to find the current spine
-index and publishes it to the status store if it changed. It resets a 200 ms
-timer. When the timer fires (scroll end) the reader computes the visible
-anchor (5.3), updates the URL with `replaceState`, and hands the location to
+index, publishes the chapter fraction to the status store at most every
+250 ms, and resets a 200 ms timer. Nothing in the frame touches the DOM or the
+scroll position, because a programmatic scroll during a touch fling ends the
+fling on iOS. When the timer fires (scroll end) the reader moves the estimate
+window (7.4), computes the visible anchor (5.3), and hands the location to
 `store/progress.ts`, which debounces writes to 500 ms. On `visibilitychange` to hidden and on `pagehide` the reader captures the
 anchor synchronously (layout is still available) and writes it in the same
 task, so the last scroll before closing a tab is not lost. The "← Library"
@@ -538,13 +544,16 @@ author, percent read, a progress bar, "Continue" and "Remove" actions, an
 import button, and whole-page drag-and-drop with a visible drop state.
 Duplicate imports show a notice and open the existing book.
 
-Reader at `/read/:bookId`: the reading column only. Moving the pointer, tapping,
-or pressing any shortcut shows a translucent top bar for 2.5 s with: back to
+Reader at `/read/:bookId`: the reading column only. The top bar holds back to
 library, book title, chapter title, and buttons for contents, bookmarks,
-search, settings, and fullscreen. Panels open as a right-side drawer over the
-text so the column never reflows. A 2 px progress bar sits at the top edge,
-and a small status line at the bottom right shows chapter progress, book
-percent, and time remaining when `showProgress` is on.
+search, settings, and fullscreen, as icons on narrow screens and icons with
+labels on wide ones. Scrolling hides the bar. A mouse movement shows it for
+2.5 s, a tap on the text toggles it on touch screens, and it stays while the
+pointer rests on it or a panel is open. Panels open as a right-side drawer on
+wide screens and as a bottom sheet on phones, animated with transform and
+opacity only, and a pointer down outside the panel closes it. A 2 px progress
+bar sits at the top edge, and a status strip along the bottom shows chapter
+progress, book percent, and time remaining when `showProgress` is on.
 
 Keyboard: `t` contents, `b` add bookmark, `B` bookmarks list, `/` search,
 `,` settings, `f` fullscreen, `[` and `]` previous and next chapter,

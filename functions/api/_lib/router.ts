@@ -9,7 +9,7 @@ import { listAll, type Kv } from './kv.ts';
  *   file:{id}       the EPUB bytes
  *   progress:{id}   ProgressRecord
  *   bookmarks:{id}  BookmarkRecord[]
- *   settings:{key}  { value, updatedAt } for "global" or "book:{id}"
+ * Reading settings are intentionally absent: they stay on each device.
  */
 
 export interface Env extends AccessEnv {
@@ -104,7 +104,7 @@ async function route(request: Request, env: Env, who: Identity, segments: string
         return json({ ok: true });
       }
       if (method === 'DELETE') {
-        await Promise.all([`meta:${id}`, `cover:${id}`, `file:${id}`, `progress:${id}`, `bookmarks:${id}`, `settings:book:${id}`].map((k) => kv.delete(k)));
+        await Promise.all([`meta:${id}`, `cover:${id}`, `file:${id}`, `progress:${id}`, `bookmarks:${id}`].map((k) => kv.delete(k)));
         return json({ ok: true });
       }
       return error(405, 'Method not allowed');
@@ -155,33 +155,6 @@ async function route(request: Request, env: Env, who: Identity, segments: string
       const list = await readJsonArray(request);
       await kv.put(`bookmarks:${id}`, JSON.stringify(list));
       return json({ ok: true, count: list.length });
-    }
-    return error(405, 'Method not allowed');
-  }
-
-  if (head === 'settings') {
-    if (segments.length === 1) {
-      if (method !== 'GET') return error(405, 'Method not allowed');
-      const keys = await listAll(kv, 'settings:');
-      const out: Record<string, unknown> = {};
-      await Promise.all(
-        keys.map(async (k) => {
-          out[k.slice('settings:'.length)] = await kv.get(k, 'json');
-        }),
-      );
-      return json(out);
-    }
-    // Keys are "global" or "book:{id}", so the path has two or three segments.
-    const key = segments.slice(1).join(':');
-    if (key !== 'global' && !/^book:[0-9a-f]{32}$/.test(key)) return error(400, 'Bad settings key');
-    if (method === 'GET') {
-      const row = await kv.get(`settings:${key}`, 'json');
-      return row ? json(row) : error(404, 'No settings');
-    }
-    if (method === 'PUT') {
-      const body = await readJson(request);
-      if (!body.value || typeof body.value !== 'object') return error(400, 'Body needs value');
-      return json(await putNewer(kv, `settings:${key}`, { value: body.value, updatedAt: stamp(body) || Date.now() }));
     }
     return error(405, 'Method not allowed');
   }

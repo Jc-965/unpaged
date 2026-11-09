@@ -35,8 +35,9 @@ export function StatusBar({ book, structure }: Props) {
       style={{ color: 'var(--muted)', background: 'linear-gradient(to top, var(--bg) 45%, transparent)' }}
       aria-live="off"
     >
-      <span>
-        {chapterNumber}/{linearCount} · {Math.round(status.chapterFraction * 100)}% of chapter · {status.percent.toFixed(1)}% · {formatRemaining(minutes)}
+      <span className="truncate">
+        {chapterNumber}/{linearCount} · {Math.round(status.chapterFraction * 100)}%<span className="hidden sm:inline"> of chapter</span> · {status.percent.toFixed(1)}% ·{' '}
+        {formatRemaining(minutes)}
       </span>
     </div>
   );

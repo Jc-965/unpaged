@@ -1,6 +1,5 @@
 import { useSyncExternalStore } from 'react';
 import { db } from './db.ts';
-import { pushSettings, type RemoteSettings } from '../sync/sync.ts';
 
 export type Theme = 'light' | 'dark' | 'sepia' | 'custom';
 
@@ -152,8 +151,6 @@ interface State {
 }
 
 let state: State = { loaded: false, global: {}, bookId: undefined, book: {} };
-/** Last write time per settings key, so a remote copy is applied only when it is newer. */
-const stamps = new Map<string, number>();
 const listeners = new Set<() => void>();
 let resolvedCache: { key: State; value: ReaderSettings } | undefined;
 
@@ -195,7 +192,6 @@ function sanitize(value: unknown): Partials {
 export async function loadSettings(): Promise<void> {
   if (state.loaded) return;
   const row = await db.settings.get('global');
-  if (row?.updatedAt) stamps.set('global', row.updatedAt);
   set({ ...state, loaded: true, global: sanitize(row?.value) });
 }
 
@@ -207,17 +203,17 @@ export async function setSettingsBook(bookId: string | undefined): Promise<void>
     return;
   }
   const row = await db.settings.get(`book:${bookId}`);
-  if (row?.updatedAt) stamps.set(`book:${bookId}`, row.updatedAt);
   set({ ...state, bookId, book: sanitize(row?.value) });
 }
 
 const pendingWrites = new Map<string, ReturnType<typeof setTimeout>>();
 
+/**
+ * Settings are deliberately per device and never synced: a phone and a Mac want different
+ * sizes and margins. Only reading progress and bookmarks travel between devices.
+ */
 function write(key: string, value: Partials): Promise<unknown> {
-  const updatedAt = Date.now();
-  stamps.set(key, updatedAt);
-  void pushSettings(key, value as Record<string, unknown>, updatedAt);
-  return db.settings.put({ key, value: value as Record<string, unknown>, updatedAt });
+  return db.settings.put({ key, value: value as Record<string, unknown>, updatedAt: Date.now() });
 }
 
 function persist(key: string, value: Partials) {
@@ -230,23 +226,6 @@ function persist(key: string, value: Partials) {
       void write(key, value);
     }, 300),
   );
-}
-
-/**
- * Applies settings pulled from the sync API where they are newer than the local copy. Writes
- * local storage without pushing back.
- */
-export async function applyRemoteSettings(remote: RemoteSettings | undefined): Promise<void> {
-  if (!remote) return;
-  for (const [key, row] of Object.entries(remote)) {
-    if (!row || typeof row.updatedAt !== 'number') continue;
-    if ((stamps.get(key) ?? 0) >= row.updatedAt) continue;
-    const value = sanitize(row.value);
-    stamps.set(key, row.updatedAt);
-    await db.settings.put({ key, value: value as Record<string, unknown>, updatedAt: row.updatedAt });
-    if (key === 'global') set({ ...state, global: value });
-    else if (state.bookId && key === `book:${state.bookId}`) set({ ...state, book: value });
-  }
 }
 
 /** Applies a patch to one layer. Book-scoped updates need an open book. */
@@ -302,7 +281,6 @@ export function resetSettingsForTests(): void {
   for (const t of pendingWrites.values()) clearTimeout(t);
   pendingWrites.clear();
   state = { loaded: false, global: {}, bookId: undefined, book: {} };
-  stamps.clear();
   resolvedCache = undefined;
   emit();
 }

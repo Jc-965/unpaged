@@ -1,11 +1,10 @@
 import { expect, test } from '@playwright/test';
-import { firstVisibleText, importBook, waitForLocationUrl, wheelThrough } from './helpers.ts';
+import { firstVisibleText, importBook, waitForReady, wheelThrough } from './helpers.ts';
 
 test.describe('typography', () => {
   test('changing font size and family keeps the first visible line', async ({ page }) => {
     await importBook(page);
     await wheelThrough(page, 30, 800);
-    await waitForLocationUrl(page);
     const before = await firstVisibleText(page);
 
     await page.keyboard.press(',');
@@ -23,8 +22,10 @@ test.describe('typography', () => {
     expect(family).toMatch(/Georgia/);
 
     await page.keyboard.press('Escape');
+    await page.waitForTimeout(900);
     await page.reload();
     await page.waitForSelector('.chapter-body');
+    await waitForReady(page);
     await page.waitForTimeout(800);
     expect(await firstVisibleText(page)).toBe(before);
     expect(await page.evaluate(() => getComputedStyle(document.querySelector('.chapter-body p')!).fontFamily)).toMatch(/Georgia/);
@@ -33,7 +34,6 @@ test.describe('typography', () => {
   test('resizing the window keeps the first visible line', async ({ page }) => {
     await importBook(page);
     await wheelThrough(page, 30, 800);
-    await waitForLocationUrl(page);
     const before = await firstVisibleText(page);
     await page.setViewportSize({ width: 700, height: 600 });
     await page.waitForTimeout(600);

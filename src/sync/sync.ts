@@ -3,8 +3,8 @@ import type { BookRecord, BookStructure, BookmarkRecord, ProgressRecord } from '
 import { db } from '../store/db.ts';
 
 /**
- * Mirrors the local library to the sync API when one is reachable. The app never waits on the
- * network to read or write locally. Every push is best effort, and pulls merge by `updatedAt` so
+ * Mirrors books, reading progress, and bookmarks to the sync API when one is reachable. Settings
+ * are per device and never synced. The app never waits on the network to read or write locally. Every push is best effort, and pulls merge by `updatedAt` so
  * the newest device wins. Without an API (local development, the production preview) the probe
  * sees a 404 and sync stays off.
  */
@@ -262,34 +262,6 @@ export async function pullBookmarks(id: string): Promise<void> {
     if (missing.length > 0) await db.bookmarks.bulkAdd(missing.map((b) => ({ ...b, bookId: id })));
   } catch (err) {
     noteError(err);
-  }
-}
-
-/* ---------- settings ---------- */
-
-export interface RemoteSettings {
-  [key: string]: { value: Record<string, unknown>; updatedAt: number } | null;
-}
-
-export async function pushSettings(key: string, value: Record<string, unknown>, updatedAt: number): Promise<void> {
-  if (!syncOn()) return;
-  try {
-    const path = key === 'global' ? 'settings/global' : `settings/${key.replace(':', '/')}`;
-    await api(path, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ value, updatedAt }) });
-  } catch (err) {
-    noteError(err);
-  }
-}
-
-export async function pullSettings(): Promise<RemoteSettings | undefined> {
-  if (!syncOn()) return undefined;
-  try {
-    const res = await api('settings');
-    if (!res.ok) return undefined;
-    return (await res.json()) as RemoteSettings;
-  } catch (err) {
-    noteError(err);
-    return undefined;
   }
 }
 

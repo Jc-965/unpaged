@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
 import { loadCustomFonts } from '../fonts/fonts.ts';
 import { bookIdFromPath } from '../location/location.ts';
-import { applyRemoteSettings, flushSettings, loadSettings, themeColors, useSettings } from '../store/settings.ts';
-import { flushSyncNow, probeSync, pullSettings } from '../sync/sync.ts';
+import { flushSettings, loadSettings, themeColors, useSettings } from '../store/settings.ts';
+import { flushSyncNow, probeSync } from '../sync/sync.ts';
 import { LibraryPage } from './library/LibraryPage.tsx';
 import { ReaderPage } from './reader/ReaderPage.tsx';
 import { useRoute } from './router.ts';
@@ -38,8 +38,7 @@ export function App() {
       if (cancelled) return;
       setReady(true);
       // The sync probe runs after first paint so a slow network never delays the library.
-      const status = await probeSync();
-      if (status.state === 'on' && !cancelled) await applyRemoteSettings(await pullSettings());
+      await probeSync();
     });
     const onHide = () => {
       if (document.visibilityState === 'hidden') {
