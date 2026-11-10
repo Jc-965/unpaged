@@ -433,6 +433,25 @@ A pending anchor (7.5) is resolved in the layout effect that inserts the target
 section's content, not in the observer, so a target that is already mounted or
 whose height does not change still resolves.
 
+Touch flings add one more rule. While a fling is in progress the browser's
+compositor owns the scroll position, and a compensating `scrollBy` from the
+page is overridden, so any height change above the viewport during a fling
+shows as a jump of that height. The reader therefore never changes a height
+above the viewport while the scroller is moving (a scroll event within the
+last 150 ms). A chapter that mounts above the viewport mid-fling keeps its
+placeholder height with its content aligned to the bottom of the box
+(`.chapter-section-deferred`), and estimate-window moves wait as well. An idle
+timer (600 ms without scroll events, which outlasts momentum) then applies the
+true heights and the window move with their compensation, which is reliable at
+rest. A deferred chapter whose box starts above the viewport top shifts its
+content by the estimate error when finalized, whether or not the box also ends
+above, so the compensation covers that case too.
+
+Only a width change reflows text, so only a width change re-anchors. Mobile
+browsers fire `resize` when the address bar collapses mid-scroll and when the
+keyboard opens; both change the height alone, and re-anchoring then would
+scroll back to the last recorded position.
+
 ### 7.5 Restoration and navigation
 
 A `pendingAnchor` is `{ location, viewportY }`. It is set by:

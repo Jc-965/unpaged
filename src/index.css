@@ -35,6 +35,13 @@ html {
   -webkit-overflow-scrolling: touch;
   scrollbar-gutter: stable;
   outline: none;
+  /* Pan and pinch stay native; a double tap must not zoom the page while reading. */
+  touch-action: pan-y pinch-zoom;
+  -webkit-tap-highlight-color: transparent;
+}
+.reader-toolbar,
+.drawer {
+  touch-action: manipulation;
 }
 
 html.hide-scrollbar .reading-scroller {
@@ -104,6 +111,19 @@ body {
 
 .chapter-section:last-child {
   padding-bottom: 0;
+}
+
+/*
+ * A chapter that mounted above the viewport while the scroller was moving keeps its placeholder
+ * height until the scroller rests, with its end aligned to the boundary the reader is scrolling
+ * toward. Changing a height above the viewport mid-fling would need a compensating scroll that a
+ * touch fling overrides.
+ */
+.chapter-section-deferred {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  overflow: hidden;
 }
 
 /* Everything inside a chapter inherits the reader's typography. Publisher CSS is filtered to formatting only. */

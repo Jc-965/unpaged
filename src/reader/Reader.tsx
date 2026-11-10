@@ -28,6 +28,10 @@ const NEAR_MARGIN = '300% 0px';
 const FAR_MARGIN = '600% 0px';
 const PENDING_TIMEOUT_MS = 6000;
 const SCROLL_END_MS = 200;
+/** No scroll events for this long means a touch fling has ended and compensating scrolls are safe. */
+const IDLE_MS = 600;
+/** A scroll event within this window means the scroller is still moving. */
+const MOVING_MS = 150;
 const STATUS_INTERVAL_MS = 250;
 const NAV_KEYS = new Set([' ', 'PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End']);
 
@@ -135,6 +139,9 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
   const originRef = useRef(0);
   const lastEstimatedPxPerChar = useRef(layout.pxPerChar);
   const disposed = useRef(false);
+  const lastScrollAt = useRef(0);
+  /** Sections holding content whose true height has not been applied yet (see finalizeDeferred). */
+  const deferredRef = useRef(new Set<number>());
   const nearIO = useRef<IntersectionObserver | null>(null);
   const farIO = useRef<IntersectionObserver | null>(null);
   const ro = useRef<ResizeObserver | null>(null);
@@ -142,6 +149,7 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
   const clampIndex = useCallback((i: number) => Math.max(0, Math.min(count - 1, Math.floor(i))), [count]);
 
   const scrollTop = useCallback(() => scrollerRef.current?.scrollTop ?? 0, []);
+  const isMoving = useCallback(() => performance.now() - lastScrollAt.current < MOVING_MS, []);
   const viewportHeight = useCallback(() => scrollerRef.current?.clientHeight ?? window.innerHeight, []);
   const scrollBy = useCallback((dy: number) => {
     scrollerRef.current?.scrollBy(0, dy);
@@ -275,7 +283,12 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
     for (const i of Array.from(mountedRef.current.keys())) {
       if (desired.has(i)) continue;
       const el = sectionEls.current[i];
-      if (el && contentRef.current.has(i)) {
+      if (el && deferredRef.current.has(i)) {
+        // Never measured: the placeholder height stays the estimate.
+        deferredRef.current.delete(i);
+        el.classList.remove('chapter-section-deferred');
+        layout.setContent(i, false, relativeScrollY());
+      } else if (el && contentRef.current.has(i)) {
         layout.setMeasured(i, el.getBoundingClientRect().height);
         const released = layout.setContent(i, false, relativeScrollY());
         el.style.height = `${released.height}px`;
@@ -347,15 +360,43 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
   );
 
   const applyHeightChanges = useCallback(
-    (changes: HeightChange[]) => {
+    (changes: HeightChange[], opts: { deferEstimates?: boolean } = {}) => {
       if (changes.length === 0) return;
       const delta = pendingRef.current ? 0 : layout.compensation(changes, relativeScrollY());
       for (const c of changes) layout.setMeasured(c.index, c.height);
       if (delta !== 0) scrollBy(delta);
-      applyReestimate();
+      if (opts.deferEstimates) requestAnimationFrame(() => applyReestimate());
+      else applyReestimate();
     },
     [applyReestimate, layout, relativeScrollY, scrollBy],
   );
+
+  /**
+   * Applies the true height of sections that mounted above the viewport while the scroller was
+   * moving, with the compensating scroll that is reliable only at rest.
+   */
+  const finalizeDeferred = useCallback(() => {
+    if (deferredRef.current.size === 0) return;
+    const rel = relativeScrollY();
+    let delta = 0;
+    for (const i of deferredRef.current) {
+      const el = sectionEls.current[i];
+      if (!el) continue;
+      // The content sat at the bottom of the placeholder box, so once the box takes the content's
+      // height, everything from that box downward shifts by the estimate error. That shift is
+      // visible whenever the box starts above the viewport top, whether or not it also ends there.
+      const startsAbove = layout.top(i) < rel;
+      const placeholder = layout.height(i);
+      el.classList.remove('chapter-section-deferred');
+      el.style.height = '';
+      const real = el.getBoundingClientRect().height;
+      layout.setMeasured(i, real);
+      if (startsAbove && !pendingRef.current) delta += real - placeholder;
+    }
+    deferredRef.current.clear();
+    if (delta !== 0) scrollBy(delta);
+    applyReestimate();
+  }, [applyReestimate, layout, relativeScrollY, scrollBy]);
 
   const onContentReady = useCallback(
     (i: number) => {
@@ -366,12 +407,21 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       renderedLength.current.set(i, textLength(body));
       layout.setContent(i, true, relativeScrollY());
       if (pendingRef.current?.target.spine === i) {
+        el.style.height = '';
         resolvePending(i);
         return;
       }
+      const entirelyAbove = layout.bottom(i) <= relativeScrollY();
+      if (entirelyAbove && isMoving() && !pendingRef.current) {
+        // Keep the placeholder height until the fling ends (see finalizeDeferred).
+        el.classList.add('chapter-section-deferred');
+        deferredRef.current.add(i);
+        return;
+      }
+      el.style.height = '';
       applyHeightChanges([{ index: i, height: el.getBoundingClientRect().height }]);
     },
-    [applyHeightChanges, bodyFor, layout, relativeScrollY, resolvePending],
+    [applyHeightChanges, bodyFor, isMoving, layout, relativeScrollY, resolvePending],
   );
 
   /* ---------- navigation ---------- */
@@ -513,8 +563,11 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
         const h = e.borderBoxSize?.[0]?.blockSize ?? e.target.getBoundingClientRect().height;
         if (Math.abs(h - layout.height(i)) > 0.5) changes.push({ index: i, height: h });
       }
+      if (changes.length === 0) return;
       computeOrigin();
-      applyHeightChanges(changes);
+      // Compensation happens here, before paint. Placeholder re-estimation writes sizes of other
+      // observed elements, which an observer callback must not do, so it waits for the next frame.
+      applyHeightChanges(changes, { deferEstimates: true });
     });
 
     for (let i = 0; i < count; i++) {
@@ -574,23 +627,33 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       }
     };
 
-    // At scroll end: move the estimate window, then record the position.
+    // At scroll end: record the position. Height work waits for the longer idle timer.
     const onScrollEnd = () => {
       const rel = relativeScrollY();
       const i = clampIndex(layout.indexAtY(rel));
-      if (!pendingRef.current) {
-        const moved = layout.setFocus(i, rel);
-        applyPlaceholderHeights(moved.changes);
-        if (moved.delta !== 0) scrollBy(moved.delta);
-      }
       publish(i);
       capture();
     };
 
+    // At rest: anything that changes heights above the viewport, with its compensating scroll.
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const onIdle = () => {
+      if (pendingRef.current) return;
+      finalizeDeferred();
+      const rel = relativeScrollY();
+      const i = clampIndex(layout.indexAtY(rel));
+      const moved = layout.setFocus(i, rel);
+      applyPlaceholderHeights(moved.changes);
+      if (moved.delta !== 0) scrollBy(moved.delta);
+    };
+
     const onScroll = () => {
+      lastScrollAt.current = performance.now();
       if (!raf) raf = requestAnimationFrame(frame);
       if (endTimer) clearTimeout(endTimer);
       endTimer = setTimeout(onScrollEnd, SCROLL_END_MS);
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(onIdle, IDLE_MS);
     };
     // Any user scroll input abandons a pending jump so the reader never snaps back later.
     const onUserScroll = () => cancelPending();
@@ -609,8 +672,9 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       window.removeEventListener('keydown', onKey);
       if (raf) cancelAnimationFrame(raf);
       if (endTimer) clearTimeout(endTimer);
+      if (idleTimer) clearTimeout(idleTimer);
     };
-  }, [applyPlaceholderHeights, cancelPending, capture, clampIndex, layout, policy, relativeScrollY, scrollBy, session]);
+  }, [applyPlaceholderHeights, cancelPending, capture, clampIndex, finalizeDeferred, layout, policy, relativeScrollY, scrollBy, session]);
 
   /* ---------- typography and resize ---------- */
 
@@ -624,6 +688,7 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
    */
   const reanchor = useCallback(() => {
     const anchor = lastAnchor.current;
+    finalizeDeferred();
     layout.invalidateMeasurements();
     for (const i of contentRef.current) {
       const el = sectionEls.current[i];
@@ -637,7 +702,7 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       const top = scrollerRef.current?.getBoundingClientRect().top ?? 0;
       if (rect) scrollBy(rect.top - top - anchor.viewportY);
     }
-  }, [applyReestimate, bodyFor, computeOrigin, layout, scrollBy]);
+  }, [applyReestimate, bodyFor, computeOrigin, finalizeDeferred, layout, scrollBy]);
 
   useLayoutEffect(() => {
     if (firstTypo.current) {
@@ -658,15 +723,40 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
     return undefined;
   }, [typoKey, reanchor]);
 
+  /**
+   * Only a width change reflows text, so only a width change re-anchors. Mobile browsers fire
+   * resize when the address bar collapses mid-scroll and when the keyboard opens; both change the
+   * height alone, and re-anchoring then would scroll back to the last recorded position.
+   * A width change that lands during a scroll waits for the scroll to end.
+   */
+  const lastWidth = useRef(0);
+  const scrollingUntil = useRef(0);
   useEffect(() => {
+    lastWidth.current = columnRef.current?.clientWidth ?? 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const attempt = () => {
+      const width = columnRef.current?.clientWidth ?? 0;
+      if (width === lastWidth.current) return;
+      if (performance.now() < scrollingUntil.current) {
+        timer = setTimeout(attempt, 250);
+        return;
+      }
+      lastWidth.current = width;
+      reanchor();
+    };
     const onResize = () => {
       if (timer) clearTimeout(timer);
-      timer = setTimeout(reanchor, 120);
+      timer = setTimeout(attempt, 120);
     };
+    const onScroll = () => {
+      scrollingUntil.current = performance.now() + 300;
+    };
+    const scroller = scrollerRef.current;
     window.addEventListener('resize', onResize);
+    scroller?.addEventListener('scroll', onScroll, { passive: true });
     return () => {
       window.removeEventListener('resize', onResize);
+      scroller?.removeEventListener('scroll', onScroll);
       if (timer) clearTimeout(timer);
     };
   }, [reanchor]);

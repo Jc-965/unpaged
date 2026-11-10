@@ -18,8 +18,8 @@ interface Props {
 
 /**
  * One spine item. Placeholders are empty sections whose height the Reader sets imperatively.
- * The explicit height is cleared in the same layout pass that inserts the content, so the
- * section never paints in an inconsistent state.
+ * `onContentReady` runs in the layout pass that inserts the content, before paint, and decides
+ * whether the explicit height goes away now or waits until the scroller is at rest.
  */
 export const ChapterSection = memo(function ChapterSection({ index, content, register, onContentReady }: Props) {
   const ref = useRef<HTMLElement | null>(null);
@@ -33,7 +33,6 @@ export const ChapterSection = memo(function ChapterSection({ index, content, reg
 
   useLayoutEffect(() => {
     if (content === undefined || !ref.current) return;
-    ref.current.style.height = '';
     onContentReady(index);
   }, [content, index, onContentReady]);
 
