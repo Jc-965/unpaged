@@ -49,7 +49,7 @@ test.describe('continuous scrolling', () => {
     expect(view.mounted.length).toBeLessThanOrEqual(16);
     expect((await currentLocation(page)).spine).toBeGreaterThan(20);
     // Far placeholders are compressed, so the document stays far below engine limits.
-    const height = await page.evaluate(() => document.documentElement.scrollHeight);
+    const height = await page.evaluate(() => document.querySelector('.reading-scroller')!.scrollHeight);
     expect(height).toBeLessThan(2_000_000);
   });
 });

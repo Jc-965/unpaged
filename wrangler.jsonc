@@ -14,6 +14,9 @@
   "kv_namespaces": [
     { "binding": "BOOKS", "id": "89d28ca4dcda4de99a6f7561825a7336" }
   ],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "reader", "database_id": "c3c19dd4-f89c-4f13-a57d-8e7546dfadd5" }
+  ],
   "vars": {
     "ACCESS_TEAM_DOMAIN": "your-team",
     "ACCESS_AUD": "your-access-aud",

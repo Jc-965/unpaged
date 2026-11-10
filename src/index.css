@@ -14,20 +14,34 @@
 }
 
 html {
-  /* The reader compensates for layout shifts itself. Native anchoring would double-adjust. */
-  overflow-anchor: none;
   background: var(--bg);
   color: var(--fg);
-  scrollbar-gutter: stable;
   /* Only colors transition. Layout properties never do, so anchors are restored against the final layout. */
   transition: background-color 220ms ease, color 220ms ease;
 }
 
-html.hide-scrollbar {
+/*
+ * The book scrolls inside this element, not the document. On iOS a tap on the status bar scrolls
+ * the document to the top; an inner scroller is immune. The reader compensates for layout shifts
+ * itself, so native scroll anchoring is off.
+ */
+.reading-scroller {
+  position: fixed;
+  inset: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-gutter: stable;
+  outline: none;
+}
+
+html.hide-scrollbar .reading-scroller {
   scrollbar-width: none;
   scrollbar-gutter: auto;
 }
-html.hide-scrollbar::-webkit-scrollbar {
+html.hide-scrollbar .reading-scroller::-webkit-scrollbar {
   display: none;
 }
 

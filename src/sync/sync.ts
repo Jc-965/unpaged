@@ -161,10 +161,16 @@ export async function ensureBookFile(id: string): Promise<ArrayBuffer | undefine
 
 /* ---------- progress ---------- */
 
-const PROGRESS_INTERVAL_MS = 30_000;
+/**
+ * Push policy: a chapter change is pushed at once, otherwise at most one push per interval
+ * with the latest record winning, plus an immediate push when the page hides or the reader
+ * leaves. A push that fails is kept and retried on the next opportunity.
+ */
+const PROGRESS_INTERVAL_MS = 20_000;
 let pendingProgress: ProgressRecord | undefined;
 let progressTimer: ReturnType<typeof setTimeout> | undefined;
 let lastProgressPush = 0;
+let lastPushed: { bookId: string; spine: number } | undefined;
 
 async function sendProgress(record: ProgressRecord, keepalive = false): Promise<void> {
   try {
@@ -176,12 +182,15 @@ async function sendProgress(record: ProgressRecord, keepalive = false): Promise<
     });
     if (!res.ok) throw new Error(`progress upload failed (${res.status})`);
     lastProgressPush = Date.now();
+    lastPushed = { bookId: record.bookId, spine: record.spine };
+    if (status.state === 'on' && status.lastError) setStatus({ state: 'on', email: status.email });
   } catch (err) {
+    // Keep the record so the next push or flush retries it.
+    if (!pendingProgress || pendingProgress.updatedAt <= record.updatedAt) pendingProgress = record;
     noteError(err);
   }
 }
 
-/** Pushes at most one progress record per interval per device, with the latest record winning. */
 export function pushProgress(record: ProgressRecord, immediate = false): void {
   if (!syncOn()) return;
   pendingProgress = record;
@@ -189,8 +198,9 @@ export function pushProgress(record: ProgressRecord, immediate = false): void {
     clearTimeout(progressTimer);
     progressTimer = undefined;
   }
+  const chapterChanged = !lastPushed || lastPushed.bookId !== record.bookId || lastPushed.spine !== record.spine;
   const due = lastProgressPush + PROGRESS_INTERVAL_MS - Date.now();
-  if (immediate || due <= 0) {
+  if (immediate || chapterChanged || due <= 0) {
     pendingProgress = undefined;
     void sendProgress(record, immediate);
     return;
@@ -272,4 +282,5 @@ export function resetSyncForTests(): void {
   if (progressTimer) clearTimeout(progressTimer);
   progressTimer = undefined;
   lastProgressPush = 0;
+  lastPushed = undefined;
 }

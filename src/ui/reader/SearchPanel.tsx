@@ -83,7 +83,7 @@ export function SearchPanel({ structure, session, onNavigate }: PanelProps) {
         <input
           id={inputId}
           type="text"
-          autoFocus
+          autoFocus={!window.matchMedia('(hover: none)').matches}
           autoComplete="off"
           spellCheck={false}
           placeholder="Search in book"

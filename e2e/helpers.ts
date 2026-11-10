@@ -48,10 +48,11 @@ export interface ViewProbe {
 export async function probe(page: Page): Promise<ViewProbe> {
   return page.evaluate(() => {
     const sections = Array.from(document.querySelectorAll<HTMLElement>('section.chapter-section'));
-    const vh = window.innerHeight;
+    const scroller = document.querySelector<HTMLElement>('.reading-scroller')!;
+    const vh = scroller.clientHeight;
     return {
       url: location.search,
-      scrollY: Math.round(window.scrollY),
+      scrollY: Math.round(scroller.scrollTop),
       mounted: sections.filter((s) => s.firstElementChild).map((s) => Number(s.dataset.spine)),
       inView: sections
         .filter((s) => {

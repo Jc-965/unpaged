@@ -196,7 +196,7 @@ requested position once the same file is imported.
 | `/` | Search |
 | `,` | Settings |
 | `f` | Fullscreen |
-| `[` and `]` | Previous and next chapter |
+| `[` and `]`, or `←` and `→` | Previous and next chapter |
 | `u` | Return to the position before the last jump |
 | `Escape` | Close the drawer |
 

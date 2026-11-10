@@ -5,6 +5,8 @@ import type { ReaderHandle } from '../../reader/Reader.tsx';
 import { useReaderStatus } from '../../reader/reader-status.ts';
 import { addBookmark, findBookmarkNear, removeBookmark } from '../../store/bookmarks.ts';
 import { useSettings } from '../../store/settings.ts';
+import { deviceName } from '../../sync/device.ts';
+import { pullProgress, syncOn } from '../../sync/sync.ts';
 import { navigate } from '../router.ts';
 import { BookmarksPanel } from './BookmarksPanel.tsx';
 import { Drawer } from './Drawer.tsx';
@@ -105,17 +107,37 @@ export function ReaderChrome({ book, structure, session, readerRef }: Props) {
       setToolbarVisible((v) => !v);
     };
     window.addEventListener('pointermove', onPointerMove, { passive: true });
-    window.addEventListener('scroll', onScroll, { passive: true });
+    // Scroll events do not bubble; capture catches the inner scroller's.
+    document.addEventListener('scroll', onScroll, { capture: true, passive: true });
     window.addEventListener('pointerdown', onPointerDown, { passive: true });
     window.addEventListener('pointerup', onPointerUp, { passive: true });
     return () => {
       window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('scroll', onScroll);
+      document.removeEventListener('scroll', onScroll, { capture: true });
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointerup', onPointerUp);
       if (hideTimer.current) clearTimeout(hideTimer.current);
     };
   }, [showToolbar]);
+
+  // Coming back to the tab: if another device read further in the meantime, continue there.
+  const lastSeenRemote = useRef(Date.now());
+  useEffect(() => {
+    const onVisible = async () => {
+      if (document.visibilityState !== 'visible' || !syncOn()) return;
+      const remote = await pullProgress(book.id);
+      if (!remote || remote.updatedAt <= lastSeenRemote.current) return;
+      lastSeenRemote.current = remote.updatedAt;
+      if (!remote.device || remote.device === deviceName()) return;
+      const here = readerRef.current?.currentLocation();
+      const same = here && here.spine === remote.spine && Math.abs(here.offset - remote.offset) < 300;
+      if (same) return;
+      readerRef.current?.navigateTo({ spine: remote.spine, offset: remote.offset });
+      setToast(`Continuing from your ${remote.device}`);
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [book.id, readerRef]);
 
   // The return chip appears for a while after each jump.
   useEffect(() => {
@@ -235,9 +257,11 @@ export function ReaderChrome({ book, structure, session, readerRef }: Props) {
           toggleFullscreen();
           break;
         case ']':
+        case 'ArrowRight':
           reader?.navigateTo({ spine: status.spine + 1 });
           break;
         case '[':
+        case 'ArrowLeft':
           reader?.navigateTo({ spine: status.spine - 1 });
           break;
         case 'u':

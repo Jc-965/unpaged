@@ -19,6 +19,9 @@ interface Props {
 export function Drawer({ title, open, dim, onClose, children }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
+    // On touch screens an autofocused field opens the keyboard and moves the page, so focus only
+    // moves to the panel where a keyboard is physical.
+    if (window.matchMedia('(hover: none)').matches) return;
     const first = ref.current?.querySelector<HTMLElement>('input, button, [tabindex]:not([tabindex="-1"])');
     first?.focus({ preventScroll: true });
   }, []);

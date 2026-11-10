@@ -4,7 +4,7 @@ import { buildReaderUrl } from '../../location/location.ts';
 import { importEpub, listBooks, listProgress, QuotaError, removeBook } from '../../store/library.ts';
 import { navigate } from '../router.ts';
 import { BookCard } from './BookCard.tsx';
-import { pullLibrary, useSyncStatus } from '../../sync/sync.ts';
+import { pullAllProgress, pullLibrary, useSyncStatus } from '../../sync/sync.ts';
 import { SyncBadge } from './SyncBadge.tsx';
 
 interface Notice {
@@ -35,6 +35,17 @@ export function LibraryPage() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // Coming back to the tab: progress made on another device shows on the cards.
+  useEffect(() => {
+    if (sync.state !== 'on') return;
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      pullAllProgress().then(() => refresh()).catch(() => undefined);
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [sync.state, refresh]);
 
   // Once the sync probe says the API is on, pull books and progress from other devices.
   useEffect(() => {

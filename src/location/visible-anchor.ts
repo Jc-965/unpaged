@@ -12,8 +12,12 @@ export interface VisibleAnchor {
 export interface SectionLookup {
   /** The chapter body element for a spine index when its content is rendered. */
   bodyFor(spine: number): HTMLElement | undefined;
-  /** The spine index whose section contains document y. */
+  /** The spine index whose section contains scroller y (scrollTop plus viewport y). */
   indexAtY(y: number): number;
+  /** Current scroll offset of the reading scroller. */
+  scrollTop(): number;
+  /** Visible height of the reading scroller. */
+  viewportHeight(): number;
 }
 
 interface Caret {
@@ -53,7 +57,7 @@ export function findVisibleAnchor(column: HTMLElement, topInset: number, lookup:
   const rect = column.getBoundingClientRect();
   if (rect.width <= 0) return undefined;
   const xs = [rect.left + Math.min(24, rect.width / 4), rect.left + rect.width / 2, rect.right - Math.min(24, rect.width / 4)];
-  const maxY = Math.min(window.innerHeight - 1, topInset + 12 * 8);
+  const maxY = Math.min(lookup.viewportHeight() - 1, topInset + 12 * 8);
   for (let y = topInset + 1; y <= maxY; y += 8) {
     for (const x of xs) {
       const caret = caretFromPoint(x, y);
@@ -74,7 +78,7 @@ export function findVisibleAnchor(column: HTMLElement, topInset: number, lookup:
 
 /** Walks the section under the viewport top for the first text whose box reaches below the inset. */
 function fallbackAnchor(topInset: number, lookup: SectionLookup): VisibleAnchor | undefined {
-  const spine = lookup.indexAtY(window.scrollY + topInset);
+  const spine = lookup.indexAtY(lookup.scrollTop() + topInset);
   for (const candidate of [spine, spine + 1]) {
     const body = lookup.bodyFor(candidate);
     if (!body) continue;

@@ -107,6 +107,12 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
   const count = structure.spine.length;
 
   const columnRef = useRef<HTMLElement | null>(null);
+  /**
+   * The book scrolls inside this element rather than the document. On iOS a tap on the status bar
+   * scrolls the document to the top, and an inner scroller is immune to it. It also keeps the
+   * library page's scroll position out of the picture.
+   */
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
   const sectionEls = useRef<(HTMLElement | null)[]>(new Array(count).fill(null));
   const layout = useMemo(
     () => new LayoutModel({ chars: structure.spine.map((s) => s.chars), pxPerChar: estimatePxPerChar(settings) }),
@@ -135,19 +141,26 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
 
   const clampIndex = useCallback((i: number) => Math.max(0, Math.min(count - 1, Math.floor(i))), [count]);
 
+  const scrollTop = useCallback(() => scrollerRef.current?.scrollTop ?? 0, []);
+  const viewportHeight = useCallback(() => scrollerRef.current?.clientHeight ?? window.innerHeight, []);
+  const scrollBy = useCallback((dy: number) => {
+    scrollerRef.current?.scrollBy(0, dy);
+  }, []);
+
   const bodyFor = useCallback((spine: number): HTMLElement | undefined => {
     const el = sectionEls.current[spine];
     return (el?.firstElementChild as HTMLElement | null) ?? undefined;
   }, []);
 
-  /** Document y of section 0's top. Sections sit at origin + layout.top(i). */
+  /** Scroller y of section 0's top. Sections sit at origin + layout.top(i). */
   const computeOrigin = useCallback(() => {
     const first = sectionEls.current[0];
-    if (first) originRef.current = first.getBoundingClientRect().top + window.scrollY;
+    const scroller = scrollerRef.current;
+    if (first && scroller) originRef.current = first.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
     return originRef.current;
   }, []);
 
-  const relativeScrollY = useCallback(() => window.scrollY + ANCHOR_INSET - originRef.current, []);
+  const relativeScrollY = useCallback(() => scrollTop() + ANCHOR_INSET - originRef.current, [scrollTop]);
 
   const publishLocation = useCallback(
     (loc: Location) => {
@@ -205,6 +218,8 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
     const anchor = findVisibleAnchor(columnRef.current, ANCHOR_INSET, {
       bodyFor,
       indexAtY: (y) => clampIndex(layout.indexAtY(y - originRef.current)),
+      scrollTop,
+      viewportHeight,
     });
     if (!anchor || !layout.isMeasured(anchor.location.spine)) return undefined;
     lastAnchor.current = anchor;
@@ -212,7 +227,7 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
     publishLocation(anchor.location);
     persist(anchor);
     return anchor;
-  }, [bodyFor, clampIndex, exposeLocation, layout, persist, publishLocation]);
+  }, [bodyFor, clampIndex, exposeLocation, layout, persist, publishLocation, scrollTop, viewportHeight]);
 
   /** Records the current position in history.state. Called when the page hides or the reader leaves. */
   const commitUrl = useCallback(() => {
@@ -271,10 +286,10 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       renderedLength.current.delete(i);
       changed = true;
     }
-    if (delta !== 0 && !pendingRef.current) window.scrollBy(0, delta);
+    if (delta !== 0 && !pendingRef.current) scrollBy(delta);
     if (changed) setMounted(new Map(mountedRef.current));
     for (const i of desired) load(i);
-  }, [layout, load, policy, relativeScrollY]);
+  }, [layout, load, policy, relativeScrollY, scrollBy]);
 
   /* ---------- heights ---------- */
 
@@ -308,8 +323,9 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
         0;
       if (pending.snippet) offset = reconcileOffset(body, offset, pending.snippet);
       const rect = rectForOffset(body, offset);
-      const dy = rect ? rect.top - pending.viewportY : el.getBoundingClientRect().top - ANCHOR_INSET;
-      window.scrollBy(0, Math.max(-window.scrollY, dy));
+      const top = scrollerRef.current?.getBoundingClientRect().top ?? 0;
+      const dy = rect ? rect.top - top - pending.viewportY : el.getBoundingClientRect().top - top - ANCHOR_INSET;
+      scrollBy(Math.max(-scrollTop(), dy));
 
       const loc: Location = { spine: i, offset: rect ? offset : 0 };
       const anchor: VisibleAnchor = { location: loc, viewportY: pending.viewportY, snippet: snippetAt(body, loc.offset) };
@@ -324,10 +340,10 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       // The focus window follows the landing point so placeholders around it are true-scale.
       const moved = layout.setFocus(i, relativeScrollY());
       applyPlaceholderHeights(moved.changes);
-      if (moved.delta !== 0) window.scrollBy(0, moved.delta);
+      if (moved.delta !== 0) scrollBy(moved.delta);
       applyReestimate();
     },
-    [applyPlaceholderHeights, applyReestimate, bodyFor, computeOrigin, exposeLocation, layout, persist, publishLocation, relativeScrollY, writeUrl],
+    [applyPlaceholderHeights, applyReestimate, bodyFor, computeOrigin, exposeLocation, layout, persist, publishLocation, relativeScrollY, scrollBy, scrollTop, writeUrl],
   );
 
   const applyHeightChanges = useCallback(
@@ -335,10 +351,10 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       if (changes.length === 0) return;
       const delta = pendingRef.current ? 0 : layout.compensation(changes, relativeScrollY());
       for (const c of changes) layout.setMeasured(c.index, c.height);
-      if (delta !== 0) window.scrollBy(0, delta);
+      if (delta !== 0) scrollBy(delta);
       applyReestimate();
     },
-    [applyReestimate, layout, relativeScrollY],
+    [applyReestimate, layout, relativeScrollY, scrollBy],
   );
 
   const onContentReady = useCallback(
@@ -379,14 +395,15 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
         if (!pendingRef.current) return;
         cancelPending();
         const el = sectionEls.current[spine];
-        if (el) window.scrollBy(0, el.getBoundingClientRect().top - ANCHOR_INSET);
+        const top = scrollerRef.current?.getBoundingClientRect().top ?? 0;
+        if (el) scrollBy(el.getBoundingClientRect().top - top - ANCHOR_INSET);
       }, PENDING_TIMEOUT_MS);
       pendingRef.current = { target: { ...target, spine }, viewportY: opts.viewportY ?? ANCHOR_INSET, snippet: opts.snippet, initial: opts.initial ?? false, timer };
       policy.jumpTo(spine);
       syncMounted();
       if (contentRef.current.has(spine)) resolvePending(spine);
     },
-    [cancelPending, clampIndex, policy, resolvePending, syncMounted],
+    [cancelPending, clampIndex, policy, resolvePending, scrollBy, syncMounted],
   );
 
   const navigateTo = useCallback(
@@ -465,6 +482,7 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       if (policy.recompute() || true) syncMounted();
     };
 
+    const root = scrollerRef.current;
     nearIO.current = new IntersectionObserver(
       (entries) => {
         for (const e of entries) {
@@ -474,7 +492,7 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
         }
         afterObservation();
       },
-      { rootMargin: NEAR_MARGIN },
+      { root, rootMargin: NEAR_MARGIN },
     );
     farIO.current = new IntersectionObserver(
       (entries) => {
@@ -485,7 +503,7 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
         }
         afterObservation();
       },
-      { rootMargin: FAR_MARGIN },
+      { root, rootMargin: FAR_MARGIN },
     );
     ro.current = new ResizeObserver((entries) => {
       const changes: HeightChange[] = [];
@@ -563,7 +581,7 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       if (!pendingRef.current) {
         const moved = layout.setFocus(i, rel);
         applyPlaceholderHeights(moved.changes);
-        if (moved.delta !== 0) window.scrollBy(0, moved.delta);
+        if (moved.delta !== 0) scrollBy(moved.delta);
       }
       publish(i);
       capture();
@@ -579,19 +597,20 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
     const onKey = (e: KeyboardEvent) => {
       if (NAV_KEYS.has(e.key) && !(e.target instanceof HTMLInputElement)) cancelPending();
     };
-    window.addEventListener('scroll', onScroll, { passive: true });
+    const scroller = scrollerRef.current;
+    scroller?.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('wheel', onUserScroll, { passive: true });
     window.addEventListener('touchmove', onUserScroll, { passive: true });
     window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('scroll', onScroll);
+      scroller?.removeEventListener('scroll', onScroll);
       window.removeEventListener('wheel', onUserScroll);
       window.removeEventListener('touchmove', onUserScroll);
       window.removeEventListener('keydown', onKey);
       if (raf) cancelAnimationFrame(raf);
       if (endTimer) clearTimeout(endTimer);
     };
-  }, [applyPlaceholderHeights, cancelPending, capture, clampIndex, layout, policy, relativeScrollY, session]);
+  }, [applyPlaceholderHeights, cancelPending, capture, clampIndex, layout, policy, relativeScrollY, scrollBy, session]);
 
   /* ---------- typography and resize ---------- */
 
@@ -615,9 +634,10 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
     if (anchor && !pendingRef.current) {
       const body = bodyFor(anchor.location.spine);
       const rect = body ? rectForOffset(body, anchor.location.offset) : undefined;
-      if (rect) window.scrollBy(0, rect.top - anchor.viewportY);
+      const top = scrollerRef.current?.getBoundingClientRect().top ?? 0;
+      if (rect) scrollBy(rect.top - top - anchor.viewportY);
     }
-  }, [applyReestimate, bodyFor, computeOrigin, layout]);
+  }, [applyReestimate, bodyFor, computeOrigin, layout, scrollBy]);
 
   useLayoutEffect(() => {
     if (firstTypo.current) {
@@ -707,10 +727,17 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
     return out;
   }, [count, mounted, onContentReady, register]);
 
+  // Keyboard scrolling (space, arrows, page keys) targets the focused scrollable element.
+  useEffect(() => {
+    scrollerRef.current?.focus({ preventScroll: true });
+  }, []);
+
   return (
-    <main ref={columnRef} className={className} style={style} lang={book.language} onClick={onClick}>
-      {sections}
-      <div className="end-spacer" aria-hidden="true" style={{ height: `calc(100vh + 200px)` }} />
-    </main>
+    <div ref={scrollerRef} className="reading-scroller" tabIndex={-1}>
+      <main ref={columnRef} className={className} style={style} lang={book.language} onClick={onClick}>
+        {sections}
+        <div className="end-spacer" aria-hidden="true" style={{ height: `calc(100dvh + 200px)` }} />
+      </main>
+    </div>
   );
 });

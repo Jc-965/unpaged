@@ -1,5 +1,6 @@
 import type { Location, ProgressRecord, SpineItem } from '../types.ts';
 import { db } from './db.ts';
+import { deviceName } from '../sync/device.ts';
 import { pushProgress } from '../sync/sync.ts';
 
 /**
@@ -50,6 +51,7 @@ export function saveProgress(book: ProgressBook, loc: Location, opts: SaveOption
     offset: loc.offset,
     percent: percentForLocation(book, loc, opts.renderedLength),
     updatedAt: Date.now(),
+    device: deviceName(),
   };
   if (opts.snippet) record.snippet = opts.snippet;
   const title = book.spine[loc.spine]?.title;

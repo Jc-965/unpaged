@@ -1,19 +1,25 @@
 import { AccessError, verifyAccess, type AccessEnv, type Identity } from './access.ts';
 import { listAll, type Kv } from './kv.ts';
+import { D1SyncStore, KvSyncStore, type D1Like, type ProgressRow, type SyncStore } from './store.ts';
 
 /**
- * The sync API. Every value is one KV key, so devices overwrite whole records and the newer
- * `updatedAt` wins where two devices race. Keys:
+ * The sync API. Books live in KV, one key per value:
  *   meta:{id}       book card (without cover bytes) and structure
  *   cover:{id}      cover bytes, content type in metadata
  *   file:{id}       the EPUB bytes
- *   progress:{id}   ProgressRecord
- *   bookmarks:{id}  BookmarkRecord[]
- * Reading settings are intentionally absent: they stay on each device.
+ * Progress and bookmarks go through a SyncStore: D1 when the DB binding exists (strongly
+ * consistent, so a position saved on one device is visible on the next read anywhere), else KV.
+ * Where two devices race, the newer `updatedAt` wins. Reading settings are intentionally absent:
+ * they stay on each device.
  */
 
 export interface Env extends AccessEnv {
   BOOKS: Kv;
+  DB?: D1Like;
+}
+
+function storeFor(env: Env): SyncStore {
+  return env.DB ? new D1SyncStore(env.DB, env.BOOKS) : new KvSyncStore(env.BOOKS);
 }
 
 /** KV refuses values above 25 MiB. */
@@ -66,16 +72,24 @@ function stamp(record: Record<string, unknown>): number {
   return typeof record.updatedAt === 'number' ? record.updatedAt : 0;
 }
 
-/** Stores `incoming` under `key` unless the stored record is newer. Returns the winner. */
-async function putNewer(kv: Kv, key: string, incoming: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const current = (await kv.get(key, 'json')) as Record<string, unknown> | null;
-  if (current && stamp(current) > stamp(incoming)) return current;
-  await kv.put(key, JSON.stringify(incoming));
-  return incoming;
+function toProgressRow(body: Record<string, unknown>, id: string): ProgressRow {
+  const row: ProgressRow = {
+    bookId: id,
+    spine: Number(body.spine),
+    offset: Number(body.offset),
+    percent: Number(body.percent),
+    updatedAt: stamp(body),
+  };
+  if (![row.spine, row.offset, row.percent].every(Number.isFinite) || row.updatedAt <= 0) throw new AccessError(400, 'Progress needs spine, offset, percent, and updatedAt');
+  if (typeof body.snippet === 'string') row.snippet = body.snippet.slice(0, 200);
+  if (typeof body.chapterTitle === 'string') row.chapterTitle = body.chapterTitle.slice(0, 200);
+  if (typeof body.device === 'string') row.device = body.device.slice(0, 40);
+  return row;
 }
 
 async function route(request: Request, env: Env, who: Identity, segments: string[]): Promise<Response> {
   const kv = env.BOOKS;
+  const store = storeFor(env);
   const method = request.method.toUpperCase();
   const [head, id, sub] = segments;
 
@@ -104,7 +118,7 @@ async function route(request: Request, env: Env, who: Identity, segments: string
         return json({ ok: true });
       }
       if (method === 'DELETE') {
-        await Promise.all([`meta:${id}`, `cover:${id}`, `file:${id}`, `progress:${id}`, `bookmarks:${id}`].map((k) => kv.delete(k)));
+        await Promise.all([...[`meta:${id}`, `cover:${id}`, `file:${id}`].map((k) => kv.delete(k)), store.deleteBook(id)]);
         return json({ ok: true });
       }
       return error(405, 'Method not allowed');
@@ -131,29 +145,27 @@ async function route(request: Request, env: Env, who: Identity, segments: string
   if (head === 'progress') {
     if (segments.length === 1) {
       if (method !== 'GET') return error(405, 'Method not allowed');
-      const keys = await listAll(kv, 'progress:');
-      const rows = await Promise.all(keys.map((k) => kv.get(k, 'json')));
-      return json(rows.filter(Boolean));
+      return json(await store.listProgress());
     }
     if (!id || !ID.test(id) || segments.length !== 2) return error(400, 'Bad book id');
     if (method === 'GET') {
-      const row = await kv.get(`progress:${id}`, 'json');
+      const row = await store.getProgress(id);
       return row ? json(row) : error(404, 'No progress');
     }
     if (method === 'PUT') {
       const body = await readJson(request);
       if (body.bookId !== id) return error(400, 'bookId does not match the path');
-      return json(await putNewer(kv, `progress:${id}`, body));
+      return json(await store.putProgress(toProgressRow(body, id)));
     }
     return error(405, 'Method not allowed');
   }
 
   if (head === 'bookmarks') {
     if (!id || !ID.test(id) || segments.length !== 2) return error(400, 'Bad book id');
-    if (method === 'GET') return json((await kv.get(`bookmarks:${id}`, 'json')) ?? []);
+    if (method === 'GET') return json(await store.getBookmarks(id));
     if (method === 'PUT') {
       const list = await readJsonArray(request);
-      await kv.put(`bookmarks:${id}`, JSON.stringify(list));
+      await store.putBookmarks(id, list);
       return json({ ok: true, count: list.length });
     }
     return error(405, 'Method not allowed');

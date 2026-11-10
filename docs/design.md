@@ -347,10 +347,16 @@ restored once against the final layout.
 
 ### 7.1 Scroll surface
 
-The document scrolls. There is no inner scroll container, so trackpad inertia,
-overscroll, keyboard paging, and the browser's own scrollbar behave natively.
-`html { overflow-anchor: none }` disables the browser's scroll anchoring so
-the reader's own compensation (7.4) is the only thing adjusting scroll.
+The book scrolls inside a fixed, viewport-filling element
+(`.reading-scroller`), not the document. The reasons are practical: on iOS a
+tap on the status bar scrolls the document to the top, which an inner
+scroller is immune to, and the library page's scroll position stays out of
+the picture. Trackpad inertia, touch momentum, keyboard paging (the scroller
+holds focus), and the scrollbar still behave natively.
+`overflow-anchor: none` on the scroller disables the browser's scroll
+anchoring so the reader's own compensation (7.4) is the only thing adjusting
+scroll. Observers use the scroller as their root, and every scroll read or
+write goes through it.
 
 ### 7.2 DOM shape
 

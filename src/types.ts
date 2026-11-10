@@ -56,6 +56,8 @@ export interface ProgressRecord {
   /** Text at the offset when saved. Used to re-find the position if the rendered text ever shifts. */
   snippet?: string;
   chapterTitle?: string;
+  /** Which device saved it, so another device can say where the position came from. */
+  device?: string;
 }
 
 export interface BookmarkRecord {

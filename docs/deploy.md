@@ -19,19 +19,26 @@ Cloudflare Worker          wrangler.jsonc: worker/index.ts plus dist/ as
         │                  static assets. Built and deployed from GitHub
         │                  on every push to main (Workers Builds).
         ├─ /api/*          functions/api/_lib/router.ts verifies the Access
-        │                  cookie's signature, then reads and writes KV.
+        │                  cookie's signature, then reads and writes storage.
         └─ everything else dist/, with index.html for /read/* paths.
-        ▼
-Workers KV                 Namespace reader-books, bound as BOOKS. Holds
-                           each EPUB, its metadata and cover, progress,
-                           and bookmarks. Reading settings stay per device.
+        │
+        ├─ Workers KV      Namespace reader-books, bound as BOOKS. Holds each
+        │                  EPUB, its metadata, and its cover.
+        └─ D1              Database reader, bound as DB. Holds reading
+                           progress and bookmarks. Reading settings stay
+                           per device and are never uploaded.
 ```
 
 The app works without the API (it then says "stored in this browser only").
-When the API answers, imports upload the book, progress is pushed at most
-once every 30 seconds and immediately when the page hides, and opening the
-library pulls books and progress from the other device. A book imported on
-the Mac appears on the phone and downloads when first opened.
+When the API answers, imports upload the book, progress is pushed as soon as
+the chapter changes, otherwise at most every 20 seconds, and immediately when
+the page hides or the reader returns to the library. Opening the library, or
+bringing a tab back to the foreground, pulls progress made elsewhere; a reader
+left open on one device offers to continue where the other device stopped. A
+book imported on the Mac appears on the phone and downloads when first opened.
+
+Progress sits in D1 rather than KV on purpose: KV reads can lag a write by up
+to a minute, D1 reads see the latest write at once.
 
 ## 2. The private GitHub repository
 
@@ -87,8 +94,10 @@ up to one month, which keeps the phone from asking for a code every day.
 
 ## 5. Storage
 
-Workers & Pages, then KV. The namespace `reader-books` is bound as `BOOKS`
-through `wrangler.jsonc`. Nothing else is needed.
+Workers & Pages, then KV: the namespace `reader-books` is bound as `BOOKS`.
+Workers & Pages, then D1: the database `reader` is bound as `DB`. Both
+bindings are in `wrangler.jsonc`. The Worker creates its two tables
+(`progress`, `bookmarks`) on first use, so no migration step exists.
 
 ## 6. Check it
 
@@ -105,14 +114,16 @@ get a standalone app icon.
 |---|---|---|
 | KV storage | 1 GB | roughly 150 novels of 6 MB |
 | KV value size | 25 MB | a book above this stays on the device that imported it, with a notice |
-| KV writes | 1,000 per day | progress is pushed at most twice a minute while reading |
+| KV writes | 1,000 per day | only imports and removals write to KV |
 | KV reads | 100,000 per day | far beyond personal use |
+| D1 rows written | 100,000 per day | progress pushes, at most three a minute while reading |
+| D1 rows read | 5 million per day | far beyond personal use |
 | Worker requests | 100,000 per day | far beyond personal use |
 | Access | 50 users | one is used |
 
 If the library outgrows KV, the file routes in `functions/api/_lib/router.ts`
 can move the `file:` and `cover:` keys to an R2 bucket without changing the
-client.
+client. Without a `DB` binding the API falls back to keeping progress in KV.
 
 ## 8. Deploying from the Mac instead of from GitHub
 
