@@ -1,56 +1,48 @@
 import { describe, expect, it } from 'vitest';
 import { parseContainer } from './container.ts';
 import { parseOpf } from './opf.ts';
-import { fileText, hasFixture, loadFixture } from '../test/fixtures.ts';
+import { fileText, openEpub } from '../test/epub-fixture.ts';
 
-describe.skipIf(!hasFixture('authors-pov.epub'))('EPUB 2 fixture (The Author\'s POV)', () => {
-  const files = loadFixture('authors-pov.epub');
+function open(version: 2 | 3) {
+  const files = openEpub(version);
   const opfPath = parseContainer(fileText(files, 'META-INF/container.xml'));
-  const opf = parseOpf(fileText(files, opfPath), opfPath);
+  return { files, opfPath, opf: parseOpf(fileText(files, opfPath), opfPath) };
+}
+
+describe('EPUB 2 package', () => {
+  const { files, opfPath, opf } = open(2);
 
   it('finds the package document', () => {
     expect(opfPath).toBe('OEBPS/content.opf');
     expect(opf.version).toBe('2.0');
   });
   it('reads metadata', () => {
-    expect(opf.title).toBe("The Author's POV");
-    expect(opf.author).toBe('Entrail_Ji');
+    expect(opf.title).toBe('The Harbour Lamps');
+    expect(opf.author).toBe('First Author');
+    expect(opf.language).toBe('en');
   });
-  it('builds the spine with zip paths', () => {
-    expect(opf.spine.length).toBeGreaterThan(800);
-    const first = opf.manifest.get(opf.spine[0]!.idref)!;
-    expect(first.href.startsWith('OEBPS/')).toBe(true);
-    expect(files[first.href]).toBeDefined();
+  it('builds the spine with zip paths that exist', () => {
+    expect(opf.spine.length).toBe(40);
+    for (const ref of opf.spine) expect(files[opf.manifest.get(ref.idref)!.href]).toBeDefined();
   });
-  it('locates the cover and the NCX', () => {
-    expect(opf.coverHref).toBeDefined();
-    expect(files[opf.coverHref!]).toBeDefined();
+  it('locates the cover from its meta element and the NCX', () => {
+    expect(opf.coverHref).toBe('OEBPS/Images/cover.jpg');
     expect(opf.ncxHref).toBe('OEBPS/toc.ncx');
     expect(opf.navHref).toBeUndefined();
   });
 });
 
-describe.skipIf(!hasFixture('circle-of-inevitability.epub'))('EPUB 3 fixture (Circle of Inevitability)', () => {
-  const files = loadFixture('circle-of-inevitability.epub');
-  const opfPath = parseContainer(fileText(files, 'META-INF/container.xml'));
-  const opf = parseOpf(fileText(files, opfPath), opfPath);
+describe('EPUB 3 package', () => {
+  const { opf } = open(3);
 
   it('reads metadata with two creators', () => {
     expect(opf.version).toBe('3.0');
-    expect(opf.title).toBe('Circle Of Inevitability');
-    expect(opf.author).toBe('Cuttlefish, Cktalon');
-    expect(opf.language).toBe('en');
+    expect(opf.author).toBe('First Author, Second Author');
   });
-  it('finds cover by properties and nav by properties', () => {
-    expect(opf.coverHref).toBe('EPUB/COI_cover.jpg');
-    expect(opf.navHref).toBe('EPUB/nav.xhtml');
-    expect(opf.ncxHref).toBe('EPUB/toc.ncx');
-  });
-  it('spine has more than a thousand items that all exist', () => {
-    expect(opf.spine.length).toBeGreaterThan(1000);
-    for (const ref of opf.spine) {
-      expect(files[opf.manifest.get(ref.idref)!.href]).toBeDefined();
-    }
+  it('finds the cover and the navigation document by their properties', () => {
+    expect(opf.coverHref).toBe('OEBPS/Images/cover.jpg');
+    expect(opf.navHref).toBe('OEBPS/nav.xhtml');
+    expect(opf.ncxHref).toBe('OEBPS/toc.ncx');
   });
 });
 

@@ -1,13 +1,12 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { hasFixture } from '../test/fixtures.ts';
+import { buildEpub, COVER } from '../test/epub-fixture.ts';
 import { db } from './db.ts';
 import { getBookStructure, importEpub, listBooks, listProgress, removeBook } from './library.ts';
 
-const file = () => new Blob([readFileSync(resolve(process.cwd(), 'fixtures', 'authors-pov.epub'))]);
+const bytes = buildEpub(2);
+const file = () => new Blob([bytes]);
 
-describe.skipIf(!hasFixture('authors-pov.epub'))('library', () => {
+describe('library', () => {
   beforeEach(async () => {
     await db.delete();
     await db.open();
@@ -17,22 +16,22 @@ describe.skipIf(!hasFixture('authors-pov.epub'))('library', () => {
     const first = await importEpub(file());
     expect(first.duplicate).toBe(false);
     expect(first.book.id).toMatch(/^[0-9a-f]{32}$/);
-    expect(first.book.title).toBe("The Author's POV");
-    expect(first.book.spineCount).toBeGreaterThan(800);
-    expect(first.book.totalChars).toBeGreaterThan(1_000_000);
+    expect(first.book.title).toBe('The Harbour Lamps');
+    expect(first.book.spineCount).toBe(40);
+    expect(first.book.totalChars).toBeGreaterThan(40_000);
     expect(first.book.cover?.type).toBe('image/jpeg');
-    expect(first.book.cover?.data.byteLength).toBeGreaterThan(1000);
+    expect(first.book.cover?.data.byteLength).toBe(COVER.byteLength);
     const structure = (await getBookStructure(first.book.id))!;
     expect(structure.spine.length).toBe(first.book.spineCount);
-    expect(structure.spine[400]!.title).toMatch(/Chapter 399/);
-    expect(structure.toc.length).toBeGreaterThan(0);
+    expect(structure.spine[11]!.title).toBe('Chapter 12');
+    expect(structure.toc.length).toBe(40);
 
     const second = await importEpub(file());
     expect(second.duplicate).toBe(true);
     expect(second.book.id).toBe(first.book.id);
     expect((await listBooks()).length).toBe(1);
-    expect((await db.files.get(first.book.id))!.data.byteLength).toBe(4607122);
-  }, 30_000);
+    expect((await db.files.get(first.book.id))!.data.byteLength).toBe(bytes.byteLength);
+  });
 
   it('stores the file for a book that exists without one, as after a pull from another device', async () => {
     const { book } = await importEpub(file());
@@ -40,8 +39,8 @@ describe.skipIf(!hasFixture('authors-pov.epub'))('library', () => {
     expect(await db.files.get(book.id)).toBeUndefined();
     const again = await importEpub(file());
     expect(again.duplicate).toBe(true);
-    expect((await db.files.get(book.id))!.data.byteLength).toBe(4607122);
-  }, 30_000);
+    expect((await db.files.get(book.id))!.data.byteLength).toBe(bytes.byteLength);
+  });
 
   it('removes a book and its dependents', async () => {
     const { book } = await importEpub(file());
@@ -55,5 +54,5 @@ describe.skipIf(!hasFixture('authors-pov.epub'))('library', () => {
     expect((await listProgress()).size).toBe(0);
     expect(await db.bookmarks.count()).toBe(0);
     expect(await db.settings.get(`book:${book.id}`)).toBeUndefined();
-  }, 30_000);
+  });
 });

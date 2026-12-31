@@ -2,7 +2,6 @@ import { expect, type Page } from '@playwright/test';
 import { resolve } from 'node:path';
 
 export const FIXTURE = resolve(process.cwd(), 'fixtures', 'synthetic.epub');
-export const BIG_FIXTURE = resolve(process.cwd(), 'fixtures', 'circle-of-inevitability.epub');
 
 /** Imports a fixture through the library page and returns the book id from the card's open action. */
 export async function importBook(page: Page, file = FIXTURE): Promise<string> {

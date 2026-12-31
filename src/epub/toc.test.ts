@@ -2,36 +2,27 @@ import { describe, expect, it } from 'vitest';
 import { parseContainer } from './container.ts';
 import { parseOpf } from './opf.ts';
 import { flattenToc, parseNav, parseNcx, resolveToc, spineIndexByPath } from './toc.ts';
-import { fileText, hasFixture, loadFixture } from '../test/fixtures.ts';
+import { fileText, openEpub } from '../test/epub-fixture.ts';
 
-function spineHrefs(files: ReturnType<typeof loadFixture>) {
+function open(version: 2 | 3) {
+  const files = openEpub(version);
   const opfPath = parseContainer(fileText(files, 'META-INF/container.xml'));
   const opf = parseOpf(fileText(files, opfPath), opfPath);
-  return { opf, hrefs: opf.spine.map((s) => opf.manifest.get(s.idref)!.href) };
+  return { files, opf, spine: spineIndexByPath(opf.spine.map((s) => opf.manifest.get(s.idref)!.href)) };
 }
 
-describe.skipIf(!hasFixture('authors-pov.epub'))('NCX (EPUB 2 fixture)', () => {
-  const files = loadFixture('authors-pov.epub');
-  const { opf, hrefs } = spineHrefs(files);
-  const toc = resolveToc(parseNcx(fileText(files, opf.ncxHref!), opf.ncxHref!), spineIndexByPath(hrefs));
-
-  it('maps every entry to a spine index in increasing order', () => {
-    const flat = flattenToc(toc);
-    expect(flat.length).toBeGreaterThan(800);
-    for (let i = 1; i < flat.length; i++) expect(flat[i]!.spine).toBeGreaterThanOrEqual(flat[i - 1]!.spine);
-    expect(flat.some((e) => /Chapter 399/.test(e.label))).toBe(true);
+describe('table of contents in a package', () => {
+  it('resolves every NCX entry to its chapter and keeps the fragment', () => {
+    const { files, opf, spine } = open(2);
+    const flat = flattenToc(resolveToc(parseNcx(fileText(files, opf.ncxHref!), opf.ncxHref!), spine));
+    expect(flat.map((e) => e.spine)).toEqual(Array.from({ length: 40 }, (_, i) => i));
+    expect(flat[11]).toMatchObject({ label: 'Chapter 12', fragment: 'title' });
   });
-});
-
-describe.skipIf(!hasFixture('circle-of-inevitability.epub'))('nav (EPUB 3 fixture)', () => {
-  const files = loadFixture('circle-of-inevitability.epub');
-  const { opf, hrefs } = spineHrefs(files);
-  const toc = resolveToc(parseNav(fileText(files, opf.navHref!), opf.navHref!), spineIndexByPath(hrefs));
-
-  it('parses nav entries and resolves them', () => {
-    const flat = flattenToc(toc);
-    expect(flat.length).toBeGreaterThan(1000);
-    expect(flat.every((e) => e.spine >= 0 && e.spine < hrefs.length)).toBe(true);
+  it('resolves every navigation document entry to its chapter', () => {
+    const { files, opf, spine } = open(3);
+    const flat = flattenToc(resolveToc(parseNav(fileText(files, opf.navHref!), opf.navHref!), spine));
+    expect(flat.map((e) => e.spine)).toEqual(Array.from({ length: 40 }, (_, i) => i));
+    expect(flat[11]!.label).toBe('Chapter 12');
   });
 });
 

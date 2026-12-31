@@ -9,7 +9,7 @@ page.on('console', (m) => { if (m.type() === 'error' && !/404/.test(m.text())) e
 const out = { ua: await ctx.newPage().then(async (p) => { const ua = await p.evaluate(() => navigator.userAgent); await p.close(); return ua.slice(0, 80); }) };
 await page.goto('http://localhost:5173/');
 await page.waitForSelector('input[type=file]', { state: 'attached', timeout: 20000 });
-await page.setInputFiles('input[type=file]', 'fixtures/circle-of-inevitability.epub');
+await page.setInputFiles('input[type=file]', 'fixtures/synthetic.epub');
 await page.waitForSelector('button[aria-label^="Open"]', { timeout: 60000 });
 await page.getByRole('button', { name: /Start reading|Continue reading/ }).first().click();
 await page.waitForSelector('main.reading-column[data-ready="true"]', { state: 'attached', timeout: 20000 });
