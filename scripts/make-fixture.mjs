@@ -1,5 +1,6 @@
 // Generates fixtures/synthetic.epub: an EPUB 3 with nav and NCX, 600 chapters of varied length,
-// an image, internal links with fragments, footnotes, a Chinese chapter, and hostile publisher CSS.
+// indented markup, an image, internal links with fragments, footnotes, a Chinese chapter, and publisher CSS
+// that tries to override the reader's typography.
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { zipSync, strToU8 } from 'fflate';
@@ -78,8 +79,8 @@ for (let i = 1; i <= CHAPTERS; i++) {
     let text = paragraph();
     if (p === 2 && i % 3 === 0) text = `<span class="italic">${text}</span>`;
     if (p === 4) body += `<p/>\n`;
-    if (p === 5 && i % 10 === 0) body += `<p class="center">* * *</p>\n`;
-    body += `<p id="p${p}">${text}</p>\n`;
+    if (p === 5 && i % 10 === 0) body += `<p class="center" id="break">* * *</p>\n`;
+    body += `\n    <p id="p${p}">${text}</p>\n`;
   }
   if (i === 5) body += `<p>An image follows.</p><p><img src="../Images/red.png" alt="A red square" width="200" height="200"/></p>\n<p>And an SVG image: <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="40" height="40"><image xlink:href="../Images/red.png" width="40" height="40"/></svg></p>`;
   if (i === 10) body += `<p>See <a href="ch020.xhtml#p10">paragraph eleven of chapter twenty</a>, or <a href="ch300.xhtml">chapter three hundred</a>, or an <a href="https://example.com/x">external page</a>, or <a href="#p3">back up this chapter</a>.</p>`;

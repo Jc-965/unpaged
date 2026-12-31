@@ -53,6 +53,28 @@ test.describe('location restoration', () => {
     expect(await firstVisibleText(page)).toBe(line);
   });
 
+  test('a reload keeps a position at a scene break', async ({ page }) => {
+    // A scene break is shorter than the saved snippet, so the snippet spans line breaks and indentation.
+    const id = await importBook(page);
+    await page.goto(`/read/${id}?chapter=49&frag=break`);
+    await page.waitForSelector('.chapter-body');
+    await waitForReady(page);
+    // Opening a link does not save progress. A small scroll does.
+    await page.mouse.move(600, 450);
+    await page.mouse.wheel(0, 4);
+    await page.waitForTimeout(400);
+    await waitForProgressWrite(page);
+    const where = await currentLocation(page);
+    expect(await firstVisibleText(page)).toBe('* * *');
+
+    await page.goto(`/read/${id}`);
+    await page.waitForSelector('.chapter-body');
+    await waitForReady(page);
+    await page.waitForTimeout(500);
+    expect(await currentLocation(page)).toEqual(where);
+    expect(await firstVisibleText(page)).toBe('* * *');
+  });
+
   test('deep links into an unloaded chapter land on the requested offset', async ({ page }) => {
     const id = await importBook(page);
     await page.goto(`/read/${id}?chapter=250&loc=1200`);

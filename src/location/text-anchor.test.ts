@@ -107,4 +107,14 @@ describe('visible points and reconciliation', () => {
     expect(reconcileOffset(doc, offset + 7, 'nothing like this at all here')).toBe(offset + 7);
     expect(reconcileOffset(doc, 3, undefined)).toBe(3);
   });
+
+  it('keeps and re-finds an offset when the markup has line breaks and indentation', () => {
+    const doc = root(`<div>\n    <p>First paragraph\n      of the chapter.</p>\n\n    <h2>\n      Chapter One\n    </h2>\n\n    <p>It was a long\n      evening in the harbour.</p>\n</div>`);
+    const offset = doc.textContent!.indexOf('Chapter One');
+    const snippet = snippetAt(doc, offset);
+    expect(snippet).toBe('Chapter One It was a long evening in the harbour.');
+    expect(reconcileOffset(doc, offset, snippet)).toBe(offset);
+    expect(reconcileOffset(doc, offset - 20, snippet)).toBe(offset);
+    expect(reconcileOffset(doc, offset + 20, snippet)).toBe(offset);
+  });
 });

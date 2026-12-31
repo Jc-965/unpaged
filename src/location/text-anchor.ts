@@ -174,18 +174,15 @@ export function snippetAt(root: Node, offset: number, length = 80): string {
  * Returns the offset of the snippet's nearest occurrence, or the original offset.
  */
 export function reconcileOffset(root: Node, offset: number, snippet: string | undefined): number {
-  if (!snippet) return offset;
-  const text = (root.textContent ?? '').replace(/\s+/g, ' ');
-  const probe = snippet.slice(0, 40);
-  if (probe.length < 8) return offset;
-  if (snippetAt(root, offset, probe.length) === probe) return offset;
+  const probe = snippet?.slice(0, 40).trim() ?? '';
+  if (probe.length < 8 || snippetAt(root, offset).startsWith(probe)) return offset;
+
+  // Snippets have collapsed whitespace, but offsets count the original text. Matching any run of
+  // whitespace between the words finds the snippet without converting between the two.
+  const pattern = new RegExp(probe.split(' ').map((word) => word.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')).join('\\s+'), 'g');
   let best: number | undefined;
-  let from = 0;
-  for (;;) {
-    const at = text.indexOf(probe, from);
-    if (at === -1) break;
-    if (best === undefined || Math.abs(at - offset) < Math.abs(best - offset)) best = at;
-    from = at + 1;
+  for (const match of (root.textContent ?? '').matchAll(pattern)) {
+    if (best === undefined || Math.abs(match.index - offset) < Math.abs(best - offset)) best = match.index;
   }
   return best ?? offset;
 }
