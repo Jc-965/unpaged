@@ -6,7 +6,7 @@
 
 **An EPUB reader that shows a whole book as one continuous page and remembers your exact place.**
 
-[Getting started](#getting-started) · [Using Unpaged](#using-unpaged) · [How it works](#how-it-works) · [Design](docs/design.md) · [Deployment](docs/deploy.md)
+**[Open Unpaged](https://unpaged.vercel.app)** · [Getting started](#getting-started) · [Using Unpaged](#using-unpaged) · [How it works](#how-it-works) · [Design](docs/design.md) · [Deployment](docs/deploy.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/reading-dark.webp">
@@ -20,7 +20,9 @@ turn. You scroll from the first chapter to the last, and only the chapters near 
 so a book with a thousand chapters scrolls as smoothly as a short one.
 
 You can use it without an account. Your books and progress then stay in your browser. If you sign
-in, the same library is available on all your devices.
+in, the same library is available on all your devices. Sign-in is not available at
+[unpaged.vercel.app](https://unpaged.vercel.app) yet, but you can set it up in
+[your own deployment](docs/deploy.md).
 
 ## Features
 
