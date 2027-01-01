@@ -4,7 +4,7 @@
 
 # Unpaged
 
-**An EPUB reader that shows a whole book as one continuous page and remembers your exact place.**
+**Read long novels and web serials as one continuous page, and return to the exact sentence where you stopped.**
 
 **[Open Unpaged](https://unpaged.vercel.app)** · [Getting started](#getting-started) · [Using Unpaged](#using-unpaged) · [How it works](#how-it-works) · [Design](docs/design.md) · [Deployment](docs/deploy.md)
 
@@ -17,7 +17,8 @@
 
 Unpaged is a browser-based EPUB reader for novels and long web serials. There are no pages to
 turn. You scroll from the first chapter to the last, and only the chapters near you are loaded,
-so a book with a thousand chapters scrolls as smoothly as a short one.
+so a book with a thousand chapters scrolls as smoothly as a short one. To see how it feels,
+[open Unpaged](https://unpaged.vercel.app) and choose **Try a sample book**.
 
 You can use it without an account. Your books and progress then stay in your browser. If you sign
 in, the same library is available on all your devices. Sign-in is not available at
@@ -227,7 +228,9 @@ pnpm test:sync
 `test:e2e` checks that no empty chapter fills the screen while scrolling, and that reloads, links,
 font changes, and window resizes return to the same line. `test:sync` runs the Worker locally and
 signs in two users on separate devices. It checks that a library follows its owner and that nobody
-else can read it.
+else can read it. To run it in WebKit, the engine behind Safari, install that browser with
+`pnpm exec playwright install webkit` and run `SYNC_BROWSER=webkit pnpm test:sync`. GitHub Actions
+runs all of these tests after every push.
 
 To try accounts yourself without a Supabase project, run `pnpm dev:sync` and open
 http://localhost:8788.
@@ -239,4 +242,5 @@ Workers. The tests use Vitest and Playwright.
 
 ## License
 
-This is a personal project. No license is granted for reuse.
+Unpaged is available under the [MIT License](LICENSE). The text of the sample book, *The Time
+Machine*, is in the public domain.
