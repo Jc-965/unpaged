@@ -627,7 +627,13 @@ its announced size. The book appears on other devices only after its file has ar
 
 Every user can send 300 requests a day that add or remove files, which is enough to import about 100
 books. The free KV plan allows 1,000 writes a day for the whole site, and this limit keeps one user
-from using them all. Bookmarks are limited to 100 KB for each book, which is about 500 bookmarks.
+from using them all. Bookmarks are limited to 100 KB for each book, which is about 500 bookmarks, and
+to 2 MB for all books of a user.
+
+A removal and an upload of the same book can overlap. The server therefore marks the book as being
+removed, deletes its files, and deletes its record last. An upload checks the record again after it
+has stored a file, and deletes that file if the book is being removed. Until the record is gone, the
+book counts toward the storage limits, and an interrupted removal can be repeated.
 
 Deleting an account marks it as closed before any data is removed. A device that is still signed in
 can then no longer upload to it. If the deletion is interrupted, the server finishes it the next

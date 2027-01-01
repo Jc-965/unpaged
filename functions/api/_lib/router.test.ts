@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { User } from './auth.ts';
 import { FakeKv } from './fake-kv.ts';
 import { handle, type Env } from './router.ts';
+import { UserStore } from './store.ts';
 import { TestD1 } from './test-d1.ts';
 
 const ADA: User = { id: '11111111-1111-1111-1111-111111111111', email: 'ada@example.com' };
@@ -186,6 +187,90 @@ describe('sync router', () => {
     expect((await call(ADA, 'PUT', `bookmarks/${BOOK}`, [])).status).toBe(404);
     await upload(ADA);
     expect((await call(ADA, 'PUT', `bookmarks/${BOOK}`, [{ snippet: 'x'.repeat(200_000) }])).status).toBe(413);
+  });
+
+  it('leaves no file behind when an upload overlaps with the removal of its book', async () => {
+    await upload(ADA);
+    const remove = env.BOOKS.delete.bind(env.BOOKS);
+    let late: number | undefined;
+    env.BOOKS.delete = async (name) => {
+      await remove(name);
+      // All files are gone here, but the book's record still exists.
+      if (name.includes('/structure/') && late === undefined) late = (await call(ADA, 'PUT', `books/${BOOK}/file`, new Uint8Array(4))).status;
+    };
+    expect((await call(ADA, 'DELETE', `books/${BOOK}`)).status).toBe(200);
+    expect(late).toBe(409);
+    expect(env.BOOKS.store.size).toBe(0);
+  });
+
+  it('finishes an interrupted removal, also when the book is imported again', async () => {
+    await upload(ADA);
+    const remove = env.BOOKS.delete.bind(env.BOOKS);
+    env.BOOKS.delete = () => Promise.reject(new Error('KV is down'));
+    expect((await call(ADA, 'DELETE', `books/${BOOK}`)).status).toBe(500);
+    expect((await call(ADA, 'GET', 'books')).body).toEqual([]);
+    expect((await call(ADA, 'GET', 'status')).body.usedBytes).toBeGreaterThan(0);
+    env.BOOKS.delete = remove;
+
+    expect((await upload(ADA)).status).toBe(200);
+    expect((await call(ADA, 'GET', 'books')).body).toHaveLength(1);
+    expect((await call(ADA, 'DELETE', `books/${BOOK}`)).status).toBe(200);
+    expect(env.BOOKS.store.size).toBe(0);
+    expect((await call(ADA, 'GET', 'status')).body.usedBytes).toBe(0);
+  });
+
+  it('leaves no file behind when an upload overlaps with the deletion of the account', async () => {
+    vi.stubGlobal('fetch', async () => new Response('{}'));
+    await upload(ADA);
+    const [put, list] = [env.BOOKS.put.bind(env.BOOKS), env.BOOKS.list.bind(env.BOOKS)];
+    let deletion: ReturnType<typeof call> | undefined;
+    let listed = () => {};
+    const filesListed = new Promise<void>((resolve) => (listed = resolve));
+    // The upload stores its file after the deletion has listed the files, and before it deletes the records.
+    env.BOOKS.put = async (...args) => {
+      deletion = call(ADA, 'DELETE', 'account');
+      await filesListed;
+      await put(...args);
+    };
+    env.BOOKS.list = async (options) => {
+      const page = await list(options);
+      listed();
+      await uploading;
+      return page;
+    };
+    const uploading = call(ADA, 'PUT', `books/${BOOK}/file`, new Uint8Array(4));
+    expect((await uploading).status).toBe(409);
+    expect((await deletion)?.status).toBe(200);
+    expect(env.BOOKS.store.size).toBe(0);
+  });
+
+  it('deletes files that a KV listing does not show yet', async () => {
+    vi.stubGlobal('fetch', async () => new Response('{}'));
+    await upload(ADA);
+    env.BOOKS.list = async () => ({ keys: [], list_complete: true });
+    expect((await call(ADA, 'DELETE', 'account')).status).toBe(200);
+    expect(env.BOOKS.store.size).toBe(0);
+  });
+
+  it('adds no records to a closed account, even for a request that started earlier', async () => {
+    const store = new UserStore(env.DB, ADA.id);
+    await store.closeAccount();
+    expect(await store.reserveBook(BOOK, { id: BOOK }, { file: 1, cover: 0, structure: 1 }, { user: MB, total: MB, books: 5 })).toBe('closed');
+    expect(await store.countWrite(5)).toBe(false);
+    expect(await store.bookIds()).toEqual([]);
+  });
+
+  it('limits the bookmarks of all books together, in bytes', async () => {
+    // Each of these characters takes three bytes, so one book is just below its own limit of 100 KB.
+    const list = [{ spine: 0, offset: 0, snippet: '世'.repeat(33_000) }];
+    const ids = Array.from({ length: 22 }, (_, i) => i.toString(16).padStart(32, '0'));
+    for (const id of ids) await upload(ADA, id);
+    const statuses = [];
+    for (const id of ids) statuses.push((await call(ADA, 'PUT', `bookmarks/${id}`, list)).status);
+    expect(statuses.slice(0, 21)).toEqual(Array(21).fill(200));
+    expect(statuses[21]).toBe(507);
+    expect((await call(ADA, 'PUT', `bookmarks/${ids[0]!}`, [{ spine: 0, offset: 0, snippet: '世'.repeat(40_000) }])).status).toBe(413);
+    expect((await call(ADA, 'PUT', `bookmarks/${ids[0]!}`, [])).status).toBe(200);
   });
 
   it('limits how many books a user can add and remove in a day', async () => {

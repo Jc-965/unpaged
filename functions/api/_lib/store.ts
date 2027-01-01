@@ -31,7 +31,7 @@ export interface StorageLimits {
   books: number;
 }
 
-export type Reservation = 'ok' | 'user-full' | 'site-full' | 'different-file';
+export type Reservation = 'ok' | 'user-full' | 'site-full' | 'different-file' | 'closed';
 
 /** The subset of D1 the store uses. */
 export interface D1Like {
@@ -53,6 +53,7 @@ const SCHEMA = [
     cover_bytes INTEGER NOT NULL,
     structure_bytes INTEGER NOT NULL,
     uploaded INTEGER NOT NULL DEFAULT 0,
+    removing INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, book_id)
   )`,
   `CREATE TABLE IF NOT EXISTS user_progress (
@@ -87,6 +88,12 @@ const SCHEMA = [
 const DAY_MS = 86_400_000;
 
 const BYTES = 'file_bytes + cover_bytes + structure_bytes';
+
+/**
+ * Part of every statement that adds data. A request can pass the check at its start and reach the
+ * database after another device has deleted the account.
+ */
+const OPEN = 'NOT EXISTS (SELECT 1 FROM closed_accounts WHERE user_id = ?1)';
 
 const schemaReady = new WeakMap<object, Promise<void>>();
 
@@ -166,6 +173,7 @@ export class UserStore {
          WHERE (SELECT COALESCE(SUM(${BYTES}), 0) FROM user_books WHERE user_id = ?1 AND book_id <> ?2) + ?7 <= ?8
            AND (SELECT COUNT(*) FROM user_books WHERE user_id = ?1 AND book_id <> ?2) < ?9
            AND (SELECT COALESCE(SUM(${BYTES}), 0) FROM user_books WHERE NOT (user_id = ?1 AND book_id = ?2)) + ?7 <= ?10
+           AND ${OPEN}
          ON CONFLICT (user_id, book_id) DO UPDATE SET
            card = excluded.card, cover_bytes = excluded.cover_bytes, structure_bytes = excluded.structure_bytes
          WHERE user_books.file_bytes = excluded.file_bytes`,
@@ -181,16 +189,24 @@ export class UserStore {
       )
     ).run();
     if (meta.changes > 0) return 'ok';
+    if (await this.isClosed()) return 'closed';
     const existing = await this.sizes(bookId);
     if (existing && existing.file !== sizes.file) return 'different-file';
     const [used, ids] = [await this.usedBytes(), await this.bookIds()];
     return used + bytes > limits.user || ids.length >= limits.books ? 'user-full' : 'site-full';
   }
 
-  /** The sizes announced for a book, or undefined when the user has no such book. */
+  /**
+   * The sizes announced for a book. Undefined when the user has no such book, and as soon as its
+   * removal or the deletion of the account has started.
+   */
   async sizes(bookId: string): Promise<BookSizes | undefined> {
     const row = await (
-      await this.query('SELECT file_bytes AS file, cover_bytes AS cover, structure_bytes AS structure FROM user_books WHERE user_id = ?1 AND book_id = ?2', bookId)
+      await this.query(
+        `SELECT file_bytes AS file, cover_bytes AS cover, structure_bytes AS structure
+         FROM user_books WHERE user_id = ?1 AND book_id = ?2 AND removing = 0 AND ${OPEN}`,
+        bookId,
+      )
     ).first<{ file: number; cover: number; structure: number }>();
     return row ? { file: row.file, cover: row.cover, structure: row.structure } : undefined;
   }
@@ -202,7 +218,7 @@ export class UserStore {
   async countWrite(limit: number): Promise<boolean> {
     const { meta } = await (
       await this.query(
-        `INSERT INTO user_writes (user_id, day, writes) VALUES (?1, ?2, 1)
+        `INSERT INTO user_writes (user_id, day, writes) SELECT ?1, ?2, 1 WHERE ${OPEN}
          ON CONFLICT (user_id) DO UPDATE SET writes = CASE WHEN day = ?2 THEN writes + 1 ELSE 1 END, day = ?2
          WHERE user_writes.day <> ?2 OR user_writes.writes < ?3`,
         Math.floor(Date.now() / DAY_MS),
@@ -214,11 +230,28 @@ export class UserStore {
 
   /** Makes a book visible to the user's other devices once its files are stored. */
   async markUploaded(bookId: string): Promise<void> {
-    await (await this.query('UPDATE user_books SET uploaded = 1 WHERE user_id = ?1 AND book_id = ?2', bookId)).run();
+    await (await this.query('UPDATE user_books SET uploaded = 1 WHERE user_id = ?1 AND book_id = ?2 AND removing = 0', bookId)).run();
   }
 
+  /**
+   * Hides a book before its files are deleted, so that an upload in progress cannot add one again.
+   * The book still counts toward the storage limits until `deleteBook`. Returns false when the user
+   * has no such book.
+   */
+  async startRemoval(bookId: string): Promise<boolean> {
+    const { meta } = await (await this.query('UPDATE user_books SET removing = 1, uploaded = 0 WHERE user_id = ?1 AND book_id = ?2', bookId)).run();
+    return meta.changes > 0;
+  }
+
+  /** Whether an earlier removal of the book was interrupted. */
+  async isRemoving(bookId: string): Promise<boolean> {
+    return (await (await this.query('SELECT 1 FROM user_books WHERE user_id = ?1 AND book_id = ?2 AND removing = 1', bookId)).first()) !== null;
+  }
+
+  /** Deletes the records of a book whose removal has started. */
   async deleteBook(bookId: string): Promise<void> {
-    for (const table of ['user_books', 'user_progress', 'user_bookmarks']) {
+    await (await this.query('DELETE FROM user_books WHERE user_id = ?1 AND book_id = ?2 AND removing = 1', bookId)).run();
+    for (const table of ['user_progress', 'user_bookmarks']) {
       await (await this.query(`DELETE FROM ${table} WHERE user_id = ?1 AND book_id = ?2`, bookId)).run();
     }
   }
@@ -264,7 +297,7 @@ export class UserStore {
       await this.query(
         `INSERT INTO user_progress (user_id, book_id, spine, offset, percent, updated_at, snippet, chapter_title, device)
          SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
-         WHERE EXISTS (SELECT 1 FROM user_books WHERE user_id = ?1 AND book_id = ?2)
+         WHERE EXISTS (SELECT 1 FROM user_books WHERE user_id = ?1 AND book_id = ?2 AND removing = 0) AND ${OPEN}
          ON CONFLICT (user_id, book_id) DO UPDATE SET
            spine = excluded.spine, offset = excluded.offset, percent = excluded.percent,
            updated_at = excluded.updated_at, snippet = excluded.snippet,
@@ -290,17 +323,22 @@ export class UserStore {
     return row ? (JSON.parse(row.data) as unknown[]) : [];
   }
 
-  /** Replaces the bookmarks of a book. Returns false when the user has no such book. */
-  async putBookmarks(bookId: string, data: string): Promise<boolean> {
+  /** Replaces the bookmarks of a book, unless all bookmarks of the user would then take more than `limit` bytes. */
+  async putBookmarks(bookId: string, data: string, limit: number): Promise<'ok' | 'no-book' | 'full'> {
     const { meta } = await (
       await this.query(
         `INSERT INTO user_bookmarks (user_id, book_id, data)
-         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM user_books WHERE user_id = ?1 AND book_id = ?2)
+         SELECT ?1, ?2, ?3
+         WHERE EXISTS (SELECT 1 FROM user_books WHERE user_id = ?1 AND book_id = ?2 AND removing = 0) AND ${OPEN}
+           AND (SELECT COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) FROM user_bookmarks WHERE user_id = ?1 AND book_id <> ?2)
+             + LENGTH(CAST(?3 AS BLOB)) <= ?4
          ON CONFLICT (user_id, book_id) DO UPDATE SET data = excluded.data`,
         bookId,
         data,
+        limit,
       )
     ).run();
-    return meta.changes > 0;
+    if (meta.changes > 0) return 'ok';
+    return (await this.sizes(bookId)) ? 'full' : 'no-book';
   }
 }

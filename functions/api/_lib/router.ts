@@ -26,7 +26,9 @@ const MAX_COVER_BYTES = 10 * MB;
 const MAX_JSON_BYTES = 2 * MB;
 const MAX_CARD_CHARS = 8 * 1024;
 /** About 500 bookmarks in one book. */
-const MAX_BOOKMARK_CHARS = 100 * 1024;
+const MAX_BOOKMARK_BYTES = 100 * 1024;
+/** Bookmarks of one user in all books. They are stored in D1, whose free plan has 500 MB for everyone. */
+const MAX_USER_BOOKMARK_BYTES = 2 * MB;
 /** Deleting an account removes up to three KV keys per book, and one request may use 1,000 KV operations. */
 const MAX_BOOKS = 300;
 /** Requests per user and day that write to KV. An import needs up to three. */
@@ -108,7 +110,8 @@ function toProgressRow(body: Record<string, unknown>, id: string): ProgressRow {
   return row;
 }
 
-type BookFile = 'file' | 'cover' | 'structure';
+const BOOK_FILES = ['file', 'cover', 'structure'] as const;
+type BookFile = (typeof BOOK_FILES)[number];
 
 async function route(request: Request, env: Env, config: AuthConfig, user: User, segments: string[]): Promise<Response> {
   const kv = env.BOOKS;
@@ -119,15 +122,25 @@ async function route(request: Request, env: Env, config: AuthConfig, user: User,
   const route = `${request.method.toUpperCase()} ${[head, id && ':id', sub, ...segments.slice(3)].filter(Boolean).join('/')}`;
   if (id !== undefined && !BOOK_ID.test(id)) throw new HttpError(400, 'Bad book id');
 
-  /** Deletes the files first. If that fails, the remaining records still show what is left to delete. */
+  /** Deletes the files before the records. If that fails, the remaining records still show what is left to delete. */
+  const removeBook = async () => {
+    for (const kind of BOOK_FILES) await kv.delete(key(kind, id!));
+    await store.deleteBook(id!);
+  };
+
   const deleteAccount = async () => {
     await store.closeAccount();
-    for (const name of await listAll(kv, `users/${user.id}/`)) await kv.delete(name);
+    // A KV listing can miss files from the last minute, so the files of every known book are added.
+    const known = (await store.bookIds()).flatMap((book) => BOOK_FILES.map((kind) => key(kind, book)));
+    for (const name of new Set([...known, ...(await listAll(kv, `users/${user.id}/`))])) await kv.delete(name);
     await store.deleteEverything();
     await deleteSignIn(config, user.id);
   };
 
-  /** Stores one part of a book. The size is checked again afterwards, because the book can be removed during the upload. */
+  /**
+   * Stores one part of a book. The size is checked again afterwards, because the book or the account
+   * can be deleted during the upload.
+   */
   const putFile = async (kind: BookFile, buffer: ArrayBuffer, metadata?: { type: string }) => {
     const expected = async () => (await store.sizes(id!))?.[kind] === buffer.byteLength;
     const mismatch = () => new HttpError(409, `The ${kind} does not match the size announced for this book`);
@@ -176,9 +189,11 @@ async function route(request: Request, env: Env, config: AuthConfig, user: User,
       if (!Number.isInteger(file) || file <= 0 || !Number.isInteger(cover) || cover < 0) throw new HttpError(400, 'Body needs fileBytes and coverBytes');
       if (file > MAX_FILE_BYTES || cover > MAX_COVER_BYTES) throw new HttpError(413, `This book is larger than the ${MAX_FILE_BYTES / MB} MB sync limit`);
       await countWrite();
+      if (await store.isRemoving(id!)) await removeBook();
       const structure = new TextEncoder().encode(JSON.stringify(body.structure));
       const before = await store.sizes(id!);
       const result = await store.reserveBook(id!, card, { file, cover, structure: structure.byteLength }, limits);
+      if (result === 'closed') throw new HttpError(401, 'This account was deleted');
       if (result === 'different-file') throw new HttpError(409, 'The file size does not match this book');
       if (result === 'user-full') throw new HttpError(507, 'Your synced library is full. Remove a book to make room.');
       if (result === 'site-full') throw new HttpError(507, 'This site has no storage left for new books.');
@@ -189,15 +204,17 @@ async function route(request: Request, env: Env, config: AuthConfig, user: User,
     }
 
     case 'DELETE books/:id':
-      if (await store.sizes(id!)) {
+      if ((await store.sizes(id!)) || (await store.isRemoving(id!))) {
         await countWrite();
-        for (const kind of ['file', 'cover', 'structure'] as const) await kv.delete(key(kind, id!));
-        await store.deleteBook(id!);
+        await store.startRemoval(id!);
+        await removeBook();
       }
       return json({ ok: true });
 
     case 'GET books/:id/file':
     case 'GET books/:id/cover': {
+      // KV can return a deleted file for up to a minute, so the record decides whether it still exists.
+      if (!(await store.sizes(id!))) throw new HttpError(404, 'No such book');
       const { value, metadata } = await kv.getWithMetadata(key(sub as BookFile, id!), 'arrayBuffer');
       if (!value) throw new HttpError(404, `No ${sub} stored`);
       return bytes(value, sub === 'file' ? 'application/epub+zip' : ((metadata as { type?: string } | null)?.type ?? 'image/jpeg'));
@@ -239,8 +256,10 @@ async function route(request: Request, env: Env, config: AuthConfig, user: User,
       const list = await readJson(request);
       if (!Array.isArray(list)) throw new HttpError(400, 'Body must be a JSON array');
       const data = JSON.stringify(list);
-      if (data.length > MAX_BOOKMARK_CHARS) throw new HttpError(413, 'This book has too many bookmarks to sync');
-      if (!(await store.putBookmarks(id!, data))) throw new HttpError(404, 'No such book');
+      if (new TextEncoder().encode(data).byteLength > MAX_BOOKMARK_BYTES) throw new HttpError(413, 'This book has too many bookmarks to sync');
+      const result = await store.putBookmarks(id!, data, MAX_USER_BOOKMARK_BYTES);
+      if (result === 'no-book') throw new HttpError(404, 'No such book');
+      if (result === 'full') throw new HttpError(507, 'You have too many bookmarks to sync. Delete some to make room.');
       return json({ ok: true });
     }
   }
