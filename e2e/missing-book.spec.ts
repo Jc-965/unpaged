@@ -30,7 +30,7 @@ test.describe('deep links to a book this browser does not have', () => {
     await expect(page.getByText('This book is not in your library')).toBeVisible();
     await page.setInputFiles('input[type=file]', FIXTURE);
     await expect(page.getByText(/contents differ from the book in the link/)).toBeVisible();
-    await page.getByRole('button', { name: 'Open at section 4 anyway' }).click();
+    await page.getByRole('button', { name: 'Open section 4' }).click();
     await page.waitForSelector('.chapter-body');
     await waitForReady(page);
     expect((await currentLocation(page)).spine).toBe(3);

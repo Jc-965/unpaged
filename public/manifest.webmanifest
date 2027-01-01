@@ -1,7 +1,7 @@
 {
   "name": "Unpaged",
   "short_name": "Unpaged",
-  "description": "A continuously scrolling EPUB reader for long novels.",
+  "description": "A continuous-scroll EPUB reader for novels and web serials.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

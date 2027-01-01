@@ -49,7 +49,7 @@ test.describe('reader panels', () => {
     await page.keyboard.press('B');
     const dialog = page.getByRole('dialog', { name: 'Bookmarks' });
     // Exactly one bookmark exists. Its row is the only button that is neither the add toggle nor a delete control.
-    const row = dialog.getByRole('button').filter({ hasNotText: /Bookmark current position|Remove bookmark here/ }).filter({ hasNot: page.locator('[aria-label^="Delete"]') }).and(dialog.locator('button:not([aria-label^="Delete"]):not([aria-label="Close panel"])'));
+    const row = dialog.getByRole('button').filter({ hasNotText: /Bookmark current position|Remove current bookmark/ }).filter({ hasNot: page.locator('[aria-label^="Delete"]') }).and(dialog.locator('button:not([aria-label^="Delete"]):not([aria-label="Close panel"])'));
     await expect(row).toHaveCount(1);
     await expect(row).toContainText(/\S/);
     await row.click();

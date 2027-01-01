@@ -119,7 +119,7 @@ export function ReaderPage({ bookId, search }: Props) {
   if (state.kind === 'error') {
     return (
       <div className="mx-auto max-w-xl px-6 py-24">
-        <h1 className="text-xl font-semibold">Could not open this book</h1>
+        <h1 className="text-xl font-semibold">Couldn’t open this book</h1>
         <p className="mt-2 text-sm" style={{ color: 'var(--muted)' }}>
           {state.message}
         </p>

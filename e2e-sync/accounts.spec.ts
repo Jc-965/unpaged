@@ -23,7 +23,7 @@ async function signIn(page: Page, user: 'ada' | 'ben'): Promise<void> {
   await page.getByRole('button', { name: 'Sign in' }).click();
   await page.getByRole('button', { name: 'Continue with Google' }).click();
   await page.getByRole('link', { name: `${user}@example.com` }).click();
-  await expect(page.getByText(`synced as ${user}@example.com`)).toBeVisible();
+  await expect(page.getByText(`Synced as ${user}@example.com`)).toBeVisible();
 }
 
 async function openAccount(page: Page): Promise<void> {
@@ -44,7 +44,7 @@ let bookId: string;
 
 test('a book imported before signing in can be added to the account', async ({ browser }) => {
   ada = await newDevice(browser);
-  await expect(ada.getByText('stored in this browser only')).toBeVisible();
+  await expect(ada.getByText('Saved in this browser')).toBeVisible();
   bookId = await importBook(ada);
   await wheelThrough(ada, 20, 800);
   await ada.keyboard.press('b');
@@ -117,7 +117,7 @@ test('signing out removes the library, and a second user of the same browser sta
   await expect(ada.locator(CARD)).toHaveCount(1);
   await openAccount(ada);
   await ada.getByRole('button', { name: 'Sign out' }).click();
-  await expect(ada.getByText('stored in this browser only')).toBeVisible();
+  await expect(ada.getByText('Saved in this browser')).toBeVisible();
   await expect(ada.locator(CARD)).toHaveCount(0);
   expect(await ada.evaluate(async () => (await indexedDB.databases()).map((d) => d.name))).toEqual(['reader']);
 
@@ -161,12 +161,12 @@ test('a second tab never shows or changes the library of the previous user', asy
   await waitForReady(tab);
   await openAccount(ada);
   await ada.getByRole('button', { name: 'Sign out' }).click();
-  await expect(ada.getByText('stored in this browser only')).toBeVisible();
-  await expect(tab.getByText('stored in this browser only')).toBeVisible();
+  await expect(ada.getByText('Saved in this browser')).toBeVisible();
+  await expect(tab.getByText('Saved in this browser')).toBeVisible();
   await expect(tab.locator(CARD)).toHaveCount(0);
 
   await signIn(ada, 'ben');
-  await expect(tab.getByText('synced as ben@example.com')).toBeVisible();
+  await expect(tab.getByText('Synced as ben@example.com')).toBeVisible();
   expect(await ada.evaluate(async () => (await indexedDB.databases()).filter((d) => d.name?.includes('11111111')))).toEqual([]);
   await tab.close();
   await openAccount(ada);
@@ -212,7 +212,7 @@ test('deleting an account removes its data and leaves the other account alone', 
   await openAccount(ada);
   ada.once('dialog', (dialog) => void dialog.accept());
   await ada.getByRole('button', { name: 'Delete account' }).click();
-  await expect(ada.getByText('stored in this browser only')).toBeVisible();
+  await expect(ada.getByText('Saved in this browser')).toBeVisible();
   const books = async (bearer: string) => (await ada.request.get('/api/books', { headers: { Authorization: `Bearer ${bearer}` } })).json();
   expect(await books(adaToken)).toEqual({ error: 'This account was deleted' });
   expect(await books(await token(ben))).toHaveLength(1);

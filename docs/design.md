@@ -2,8 +2,8 @@
 
 Unpaged is a local-first EPUB reader built around continuous vertical scrolling. This
 document explains its architecture, the data it stores, and the reasons for the main
-decisions. The setup and usage instructions are in the [README](../README.md), and the
-optional deployment with accounts is described in [deploy.md](deploy.md).
+decisions. Setup and usage instructions are in the [README](../README.md), and
+[deploy.md](deploy.md) describes the optional deployment with accounts.
 
 ## 1. Goals and scope
 
@@ -181,7 +181,7 @@ leaves room to add a `cfi` parameter later.
 ```
 
 The address shown while reading is the bare form. A pasted link with `chapter`
-and `loc` (or `frag`) is honoured on load and then replaced with the bare
+and `loc` (or `frag`) is honored on load and then replaced with the bare
 form, so the address bar never changes while the reader scrolls. The position
 travels in `history.state` instead: every push and replace stores
 `{ spine, offset }` there, Back and Forward read it on `popstate`, and a
@@ -600,10 +600,10 @@ sign-in client is never downloaded.
 
 ### 10.1 Identity
 
-Supabase Auth handles the sign-in with Google and gives the browser a short-lived access token.
+Supabase Auth handles Google sign-in and issues a short-lived access token to the browser.
 The Worker verifies the token's signature with the project's public keys, and checks its issuer,
-audience, expiry, and role. The user id comes only from the verified token. A request cannot name
-another user.
+audience, expiry, and role. The user ID comes only from the verified token, so a request cannot act
+on behalf of another user.
 
 Libraries are stored in Cloudflare because the Worker already serves the app, and because the
 free Supabase plan pauses a project that is rarely used. Nobody can sign in or renew their hourly
@@ -625,10 +625,10 @@ storage. The limits are checked inside the same SQL statement that writes the re
 parallel uploads cannot exceed them together. The cover and the file follow, and each must match
 its announced size. The book appears on other devices only after its file has arrived.
 
-Every user can send 300 requests a day that add or remove files, which is enough to import about 100
-books. The free KV plan allows 1,000 writes a day for the whole site, and this limit keeps one user
-from using them all. Bookmarks are limited to 100 KB for each book, which is about 500 bookmarks, and
-to 2 MB for all books of a user.
+Each user is limited to 300 requests a day that add or remove files, which is enough to import about
+100 books. The free KV plan allows 1,000 writes a day for the whole site, and the per-user limit
+prevents one user from exhausting that quota. Bookmarks are limited to 100 KB for each book, which is
+about 500 bookmarks, and to 2 MB for all books of a user.
 
 A removal and an upload of the same book can overlap. The server therefore marks the book as being
 removed, deletes its files, and deletes its record last. An upload checks the record again after it
@@ -639,8 +639,8 @@ Deleting an account marks it as closed before any data is removed. A device that
 can then no longer upload to it. If the deletion is interrupted, the server finishes it the next
 time the app opens on a device that is still signed in.
 
-Two users who upload the same book get two separate copies. Sharing one copy would save storage,
-but it would let a user find out that someone else has the book.
+Two users who upload the same book get two separate copies. Deduplicating files across accounts would
+save storage, but it would let a user infer that someone else has the book.
 
 ### 10.3 Local data
 
@@ -649,9 +649,9 @@ account are in a separate database, which also holds the settings and fonts of t
 picks the database when it starts, so signing in or out reloads the page. After the first sign-in,
 the library offers to move the earlier books into the account.
 
-Signing out deletes the account's database from the browser. The app first sends the changes that
-are still waiting. If a book, a position, or a bookmark still has not reached the server, the app
-says what would be lost and asks before it signs out.
+Signing out deletes the account's database from the browser. The app first sends any pending changes.
+If a book, a position, or a bookmark still has not reached the server, the app lists what would be
+lost and asks for confirmation before signing out.
 
 ### 10.4 Merging
 
@@ -667,9 +667,9 @@ says what would be lost and asks before it signs out.
 
 ### 10.5 Content security
 
-Book files come from outside, and the session token is in the browser's storage. The sanitizer
+Book files are untrusted input, and the session token is in the browser's storage. The sanitizer
 removes scripts from chapters (section 6.3), and `public/_headers` adds a content security policy
-that blocks scripts from any other source as a second layer.
+that blocks scripts from any other source as defense in depth.
 
 ## 11. Testing
 

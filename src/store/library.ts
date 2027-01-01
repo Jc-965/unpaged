@@ -14,7 +14,7 @@ export interface ImportResult {
 
 export class QuotaError extends Error {
   constructor(public readonly bytes: number) {
-    super(`Not enough storage for a ${(bytes / 1024 / 1024).toFixed(1)} MB book`);
+    super(`There isn’t enough browser storage for this ${(bytes / 1024 / 1024).toFixed(1)} MB book. Remove a book or free up space, then try again.`);
     this.name = 'QuotaError';
   }
 }

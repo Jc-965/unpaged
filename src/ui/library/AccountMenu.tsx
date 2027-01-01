@@ -24,20 +24,20 @@ export function SyncLine({ status }: { status: SyncStatus }) {
     case 'on':
       return (
         <Dot color={status.lastError ? '#d97706' : '#16a34a'} title={status.lastError}>
-          {status.lastError ? `last sync failed: ${status.lastError}` : `synced as ${status.email}`}
+          {status.lastError ? `Last sync failed: ${status.lastError}` : `Synced as ${status.email}`}
         </Dot>
       );
     case 'paused':
-      return <Dot color="#d97706">sync paused, sign in to continue</Dot>;
+      return <Dot color="#d97706">Sync paused. Sign in to resume.</Dot>;
     case 'error':
       return (
         <Dot color="#dc2626" title={status.message}>
-          sync unavailable
+          Sync unavailable
         </Dot>
       );
     case 'available':
     case 'off':
-      return <span>stored in this browser only</span>;
+      return <span>Saved in this browser</span>;
     default:
       return null;
   }
@@ -132,8 +132,8 @@ export function AccountMenu({ status }: { status: SyncStatus }) {
             <>
               <p>
                 {status.state === 'paused'
-                  ? 'Your session has ended. Sign in again to continue syncing.'
-                  : 'Sign in to use the same books, progress, and bookmarks on all your devices. Your books are uploaded to this site. Other users cannot see them.'}
+                  ? 'Your session has ended. Sign in again to resume syncing.'
+                  : 'Sign in to sync your books, reading progress, and bookmarks across devices. EPUB files in your account are stored online and are not visible to other users.'}
               </p>
               <button
                 type="button"
@@ -149,7 +149,7 @@ export function AccountMenu({ status }: { status: SyncStatus }) {
                   Sign out
                 </button>
               )}
-              {status.state === 'available' && status.problem && !problem && <Problem text={`Sign-in did not finish: ${status.problem}`} />}
+              {status.state === 'available' && status.problem && !problem && <Problem text={`Couldn’t complete sign-in: ${status.problem}`} />}
             </>
           )}
           {problem && <Problem text={problem} />}

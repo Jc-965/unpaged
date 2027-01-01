@@ -222,7 +222,7 @@ function FontFamilyField({ value, onChange, overridden, onReset }: FontFamilyFie
       setCustomFonts(await listCustomFonts());
       await selectCustom(family);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not import the font file');
+      setError(err instanceof Error ? err.message : 'Couldn’t import the font file. Try a different file.');
     }
   };
 

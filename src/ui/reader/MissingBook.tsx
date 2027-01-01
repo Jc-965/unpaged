@@ -85,7 +85,7 @@ export function MissingBook({ bookId, requested, onImported }: Props) {
                 style={{ background: 'var(--accent)' }}
                 onClick={() => navigate(buildReaderUrl(mismatch.book.id, { spine: requested.spine }), { replace: true })}
               >
-                Open at section {requested.spine + 1} anyway
+                Open section {requested.spine + 1}
               </button>
             )}
             <button type="button" className="rounded-md border px-3 py-1.5" style={{ borderColor: 'var(--border)' }} onClick={() => navigate(buildReaderUrl(mismatch.book.id), { replace: true })}>

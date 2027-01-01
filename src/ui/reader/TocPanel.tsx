@@ -53,7 +53,7 @@ export function TocPanel({ structure, currentSpine, onNavigate, onClose }: Panel
 
       {shown.length === 0 && (
         <p className="px-4 py-3 text-sm" style={{ color: 'var(--muted)' }}>
-          {filtering ? 'No entries match.' : 'This book has no contents.'}
+          {filtering ? 'No matching sections.' : 'No table of contents available.'}
         </p>
       )}
       <ul aria-label="Table of contents" className="min-h-0 flex-1 overflow-y-auto py-1">

@@ -12,12 +12,12 @@ export interface ParsedBook {
 /** Builds the library record for an opened EPUB. Runs the OPF, TOC, and text summaries. */
 export async function parseBook(source: BookSource): Promise<ParsedBook> {
   const containerXml = await source.text('META-INF/container.xml');
-  if (!containerXml) throw new Error('Not an EPUB: META-INF/container.xml is missing');
+  if (!containerXml) throw new Error('This file is not a valid EPUB (META-INF/container.xml is missing)');
   const opfPath = parseContainer(containerXml);
   const opfXml = await source.text(opfPath);
-  if (!opfXml) throw new Error(`Package document ${opfPath} is missing`);
+  if (!opfXml) throw new Error(`This EPUB is incomplete (${opfPath} is missing)`);
   const opf = parseOpf(opfXml, opfPath);
-  if (opf.spine.length === 0) throw new Error('The EPUB has an empty spine');
+  if (opf.spine.length === 0) throw new Error('This EPUB does not list any chapters');
 
   const hrefs = opf.spine.map((s) => opf.manifest.get(s.idref)!.href);
   const summary = await source.summarize(hrefs);

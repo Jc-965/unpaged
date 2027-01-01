@@ -72,7 +72,7 @@ async function api(path: string, init: RequestInit = {}, allow: number[] = []): 
   }
   if (!res.ok && !allow.includes(res.status)) {
     const body = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(body.error ?? `The server answered with status ${res.status}`);
+    throw new Error(body.error ?? `The server returned HTTP ${res.status}`);
   }
   return res;
 }

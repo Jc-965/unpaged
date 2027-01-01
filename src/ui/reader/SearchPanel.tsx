@@ -71,7 +71,7 @@ export function SearchPanel({ structure, session, onNavigate }: PanelProps) {
 
   let summary = '';
   if (status === 'searching') summary = 'Searching…';
-  else if (status === 'failed') summary = 'Search failed.';
+  else if (status === 'failed') summary = 'Couldn’t search this book. Try again.';
   else if (results) summary = summarizeResults(results.hits.length, groups.length, RESULT_LIMIT);
 
   return (

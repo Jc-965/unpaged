@@ -84,7 +84,7 @@ export function LibraryPage() {
             setNotice({ kind: 'info', text: `Imported "${result.book.title}".` });
           }
         } catch (err) {
-          const text = err instanceof QuotaError ? err.message : `Could not import ${file.name}: ${err instanceof Error ? err.message : String(err)}`;
+          const text = err instanceof QuotaError ? err.message : `Couldn’t import ${file.name}: ${err instanceof Error ? err.message : String(err)}`;
           setNotice({ kind: 'error', text });
         }
       }
@@ -99,11 +99,11 @@ export function LibraryPage() {
     setImporting('The Time Machine');
     try {
       const res = await fetch(SAMPLE_URL);
-      if (!res.ok) throw new Error(`The server answered with status ${res.status}`);
+      if (!res.ok) throw new Error(`The server returned HTTP ${res.status}`);
       const { book } = await importEpub(await res.blob());
       navigate(buildReaderUrl(book.id));
     } catch (err) {
-      const text = err instanceof QuotaError ? err.message : 'Could not load the sample book. Check your connection and try again.';
+      const text = err instanceof QuotaError ? err.message : 'Couldn’t load the sample book. Check your connection and try again.';
       setNotice({ kind: 'error', text });
       setImporting(null);
     }
@@ -116,7 +116,7 @@ export function LibraryPage() {
       await refresh();
       await syncLatest();
     } catch (err) {
-      setNotice({ kind: 'error', text: `Could not add every book: ${err instanceof Error ? err.message : String(err)}` });
+      setNotice({ kind: 'error', text: `Couldn’t add all of your books: ${err instanceof Error ? err.message : String(err)}` });
     }
     setMoving(false);
     await refresh();
@@ -234,9 +234,9 @@ export function LibraryPage() {
               className="flex w-full flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-24 text-center"
               style={{ borderColor: dragging ? 'var(--accent)' : 'var(--border)' }}
             >
-              <span className="text-lg font-medium">Drop an EPUB here</span>
+              <span className="text-lg font-medium">Drop an EPUB file here</span>
               <span className="mt-2 text-sm" style={{ color: 'var(--muted)' }}>
-                or click to choose a file. {sync.state === 'on' ? 'It is uploaded to your account.' : 'It stays in this browser.'}
+                Or choose a file. {sync.state === 'on' ? 'Books are saved in this browser and uploaded to your account.' : 'Books are stored locally in your browser.'}
               </span>
             </button>
             <p className="mt-8 text-sm" style={{ color: 'var(--muted)' }}>

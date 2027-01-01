@@ -82,7 +82,7 @@ export function BookmarksPanel({ book, structure, readerRef, current, onNavigate
           className="w-full rounded px-3 py-2 text-sm font-medium disabled:cursor-not-allowed disabled:opacity-50"
           style={{ background: 'var(--accent)', color: 'var(--bg)' }}
         >
-          {here ? 'Remove bookmark here' : 'Bookmark current position'}
+          {here ? 'Remove current bookmark' : 'Bookmark current position'}
         </button>
       </div>
 

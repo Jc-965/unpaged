@@ -22,7 +22,7 @@ test.describe('library', () => {
     await page.route('**/sample/*.epub', (route) => route.abort());
     await page.goto('/');
     await page.getByRole('button', { name: 'Try a sample book' }).click();
-    await expect(page.getByText('Could not load the sample book. Check your connection and try again.')).toBeVisible();
+    await expect(page.getByText('Couldn’t load the sample book. Check your connection and try again.')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Try a sample book' })).toBeEnabled();
   });
 
