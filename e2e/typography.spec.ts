@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { firstVisibleText, importBook, waitForReady, wheelThrough } from './helpers.ts';
+import { currentLocation, firstVisibleText, importBook, waitForReady, wheelThrough } from './helpers.ts';
 
 test.describe('typography', () => {
   test('changing font size and family keeps the first visible line', async ({ page }) => {
@@ -41,6 +41,23 @@ test.describe('typography', () => {
     await page.setViewportSize({ width: 1200, height: 900 });
     await page.waitForTimeout(600);
     expect(await firstVisibleText(page)).toBe(before);
+  });
+
+  test('resizing keeps the position when earlier chapters reflow too', async ({ page }) => {
+    await importBook(page);
+    // Past the first chapter, a new width also changes the height of the chapter above the screen.
+    await wheelThrough(page, 12, 800);
+    for (let step = 0; step < 5; step++) {
+      await page.mouse.wheel(0, 1700 + step * 137);
+      await page.waitForTimeout(700);
+      const [text, where] = [await firstVisibleText(page), await currentLocation(page)];
+      for (const size of [{ width: 700, height: 600 }, { width: 1200, height: 900 }]) {
+        await page.setViewportSize(size);
+        await page.waitForTimeout(600);
+        expect(await currentLocation(page), `step ${step}, width ${size.width}`).toEqual(where);
+        expect(await firstVisibleText(page), `step ${step}, width ${size.width}`).toBe(text);
+      }
+    }
   });
 
   test('publisher styles do not override the reader font', async ({ page }) => {

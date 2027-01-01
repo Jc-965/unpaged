@@ -24,14 +24,20 @@ interface Props {
   search: string;
 }
 
+/** The linked passage of a page that is reloaded before the reader has moved on from it. */
+function linkFromHistory(): NavTarget | undefined {
+  const state = history.state as (Partial<NavTarget> & { link?: boolean }) | null;
+  return state?.link && typeof state.spine === 'number' ? { spine: state.spine, offset: state.offset ?? 0 } : undefined;
+}
+
 /** Opens a book and hosts the reader and its chrome. Remounts when the book id changes. */
 export function ReaderPage({ bookId, search }: Props) {
   const [state, setState] = useState<State>({ kind: 'loading' });
   // Bumped when the missing-book prompt imports this very book, so the load runs again for the same id.
   const [attempt, setAttempt] = useState(0);
   const readerRef = useRef<ReaderHandle>(null);
-  // The URL at mount decides the opening position. Later URL changes are handled by the Reader.
-  const initialSearch = useRef(search);
+  // A link decides the opening position. Later URL changes are handled by the Reader.
+  const linked = useRef(targetFromParams(search) ?? linkFromHistory());
 
   useEffect(() => {
     let cancelled = false;
@@ -108,7 +114,7 @@ export function ReaderPage({ bookId, search }: Props) {
     );
   }
   if (state.kind === 'missing') {
-    return <MissingBook bookId={bookId} requested={targetFromParams(initialSearch.current)} onImported={() => setAttempt((a) => a + 1)} />;
+    return <MissingBook bookId={bookId} requested={linked.current} onImported={() => setAttempt((a) => a + 1)} />;
   }
   if (state.kind === 'error') {
     return (
@@ -125,13 +131,12 @@ export function ReaderPage({ bookId, search }: Props) {
   }
 
   const { book, structure, session, progress } = state;
-  const fromUrl = targetFromParams(initialSearch.current);
-  const initialTarget: NavTarget | undefined = fromUrl ?? (progress ? { spine: progress.spine, offset: progress.offset } : undefined);
-  const initialSnippet = fromUrl ? undefined : progress?.snippet;
+  const initialTarget: NavTarget | undefined = linked.current ?? (progress ? { spine: progress.spine, offset: progress.offset } : undefined);
+  const initialSnippet = linked.current ? undefined : progress?.snippet;
 
   return (
     <>
-      <Reader ref={readerRef} book={book} structure={structure} session={session} initialTarget={initialTarget} initialSnippet={initialSnippet} />
+      <Reader ref={readerRef} book={book} structure={structure} session={session} initialTarget={initialTarget} initialSnippet={initialSnippet} openedFromLink={linked.current !== undefined} />
       <ReaderChrome book={book} structure={structure} session={session} readerRef={readerRef} openedAt={progress?.updatedAt ?? 0} />
     </>
   );

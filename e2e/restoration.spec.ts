@@ -93,6 +93,28 @@ test.describe('location restoration', () => {
     expect(inView).toBe(true);
   });
 
+  test('a reload after opening a link stays at the linked passage and keeps the saved position', async ({ page }) => {
+    const id = await importBook(page);
+    await wheelThrough(page, 8, 800);
+    await waitForProgressWrite(page);
+    const saved = await currentLocation(page);
+    for (const [spine, offset] of [[60, 0], [61, 900], [62, 1500], [63, 0]]) {
+      await page.goto(`/read/${id}?chapter=${spine}&loc=${offset}`);
+      await waitForReady(page);
+      await waitForProgressWrite(page);
+      await page.reload();
+      await waitForReady(page);
+      await page.waitForTimeout(500);
+      expect(await currentLocation(page), `chapter ${spine}`).toEqual({ spine, offset });
+    }
+    // The link was only looked at, so the book itself still opens at the saved position.
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Continue reading' }).click();
+    await waitForReady(page);
+    await page.waitForTimeout(500);
+    expect(await currentLocation(page)).toEqual(saved);
+  });
+
   test('restores the start, middle and end of a chapter', async ({ page }) => {
     const id = await importBook(page);
     for (const loc of [0, 3000, 999_999]) {

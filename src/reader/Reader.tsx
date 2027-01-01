@@ -55,6 +55,8 @@ interface Props {
   initialTarget: NavTarget | undefined;
   /** Snippet saved with the progress record, used to re-find the offset if the text shifted. */
   initialSnippet: string | undefined;
+  /** The book was opened at a linked passage instead of the saved position. */
+  openedFromLink: boolean;
 }
 
 interface Pending {
@@ -106,7 +108,7 @@ function estimatePxPerChar(s: ReaderSettings): number {
   return (lineHeightPx / charsPerLine) * 1.35;
 }
 
-export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, structure, session, initialTarget, initialSnippet }, ref) {
+export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, structure, session, initialTarget, initialSnippet, openedFromLink }, ref) {
   const settings = useSettings();
   const count = structure.spine.length;
 
@@ -145,6 +147,11 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
   const nearIO = useRef<IntersectionObserver | null>(null);
   const farIO = useRef<IntersectionObserver | null>(null);
   const ro = useRef<ResizeObserver | null>(null);
+  /** True until the reader moves away from a linked passage. Until then nothing is saved. */
+  const atLink = useRef(openedFromLink);
+  /** Column width of the current layout. A different width means that the text has reflowed. */
+  const layoutWidth = useRef(0);
+  const scheduleReanchor = useRef(() => {});
 
   const clampIndex = useCallback((i: number) => Math.max(0, Math.min(count - 1, Math.floor(i))), [count]);
 
@@ -185,9 +192,11 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
   const writeUrl = useCallback(
     (loc: Location, mode: 'replace' | 'push') => {
       const url = buildReaderUrl(book.id);
+      // The address no longer names the linked passage, so the history entry does, for a reload.
+      const state = atLink.current ? { ...loc, link: true } : loc;
       try {
-        if (mode === 'push') pushUrlSilently(url, loc);
-        else replaceUrlSilently(url, loc);
+        if (mode === 'push') pushUrlSilently(url, state);
+        else replaceUrlSilently(url, state);
       } catch {
         // Safari rate limits history updates. The next write retries.
       }
@@ -205,9 +214,13 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
 
   const persist = useCallback(
     (anchor: VisibleAnchor) => {
+      if (atLink.current) {
+        atLink.current = false;
+        writeUrl(anchor.location, 'replace');
+      }
       saveProgress(progressBook, anchor.location, { snippet: anchor.snippet, renderedLength: renderedLength.current.get(anchor.location.spine) });
     },
-    [progressBook],
+    [progressBook, writeUrl],
   );
 
   /**
@@ -221,7 +234,10 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
     if (previous) {
       const body = bodyFor(previous.location.spine);
       const rect = body ? rectForOffset(body, previous.location.offset) : undefined;
-      if (rect && rect.height > 0 && Math.abs(rect.top - previous.viewportY) < 0.5) return previous;
+      // Browsers round scroll positions, so a correction can move the text by a pixel. That must not
+      // count as reading on from a linked passage.
+      const tolerance = atLink.current ? 2 : 0.5;
+      if (rect && rect.height > 0 && Math.abs(rect.top - previous.viewportY) < tolerance) return previous;
     }
     const anchor = findVisibleAnchor(columnRef.current, ANCHOR_INSET, {
       bodyFor,
@@ -344,6 +360,7 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       const anchor: VisibleAnchor = { location: loc, viewportY: pending.viewportY, snippet: snippetAt(body, loc.offset) };
       lastAnchor.current = anchor;
       restoredRef.current = true;
+      if (!pending.initial) atLink.current = false;
       writeUrl(loc, 'replace');
       exposeLocation(loc);
       if (columnRef.current) columnRef.current.dataset.ready = 'true';
@@ -555,7 +572,14 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       },
       { root, rootMargin: FAR_MARGIN },
     );
+    layoutWidth.current = columnRef.current?.clientWidth ?? 0;
     ro.current = new ResizeObserver((entries) => {
+      // After a width change, every height is new and the last anchor is the only reliable position.
+      // Compensating for single sections here would scroll, and the scroll would replace that anchor.
+      if (columnRef.current?.clientWidth !== layoutWidth.current) {
+        scheduleReanchor.current();
+        return;
+      }
       const changes: HeightChange[] = [];
       for (const e of entries) {
         const i = indexOf(e.target);
@@ -688,6 +712,7 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
    */
   const reanchor = useCallback(() => {
     const anchor = lastAnchor.current;
+    layoutWidth.current = columnRef.current?.clientWidth ?? 0;
     finalizeDeferred();
     layout.invalidateMeasurements();
     for (const i of contentRef.current) {
@@ -729,19 +754,15 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
    * height alone, and re-anchoring then would scroll back to the last recorded position.
    * A width change that lands during a scroll waits for the scroll to end.
    */
-  const lastWidth = useRef(0);
   const scrollingUntil = useRef(0);
   useEffect(() => {
-    lastWidth.current = columnRef.current?.clientWidth ?? 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const attempt = () => {
-      const width = columnRef.current?.clientWidth ?? 0;
-      if (width === lastWidth.current) return;
+      if ((columnRef.current?.clientWidth ?? 0) === layoutWidth.current) return;
       if (performance.now() < scrollingUntil.current) {
         timer = setTimeout(attempt, 250);
         return;
       }
-      lastWidth.current = width;
       reanchor();
     };
     const onResize = () => {
@@ -752,6 +773,7 @@ export const Reader = forwardRef<ReaderHandle, Props>(function Reader({ book, st
       scrollingUntil.current = performance.now() + 300;
     };
     const scroller = scrollerRef.current;
+    scheduleReanchor.current = onResize;
     window.addEventListener('resize', onResize);
     scroller?.addEventListener('scroll', onScroll, { passive: true });
     return () => {
