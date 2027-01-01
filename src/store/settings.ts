@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { db } from './db.ts';
+import { deviceDb } from './db.ts';
 
 export type Theme = 'light' | 'dark' | 'sepia' | 'custom';
 
@@ -191,7 +191,7 @@ function sanitize(value: unknown): Partials {
 /** Loads global settings once. Safe to call repeatedly. */
 export async function loadSettings(): Promise<void> {
   if (state.loaded) return;
-  const row = await db.settings.get('global');
+  const row = await deviceDb.settings.get('global');
   set({ ...state, loaded: true, global: sanitize(row?.value) });
 }
 
@@ -202,7 +202,7 @@ export async function setSettingsBook(bookId: string | undefined): Promise<void>
     set({ ...state, bookId: undefined, book: {} });
     return;
   }
-  const row = await db.settings.get(`book:${bookId}`);
+  const row = await deviceDb.settings.get(`book:${bookId}`);
   set({ ...state, bookId, book: sanitize(row?.value) });
 }
 
@@ -213,7 +213,7 @@ const pendingWrites = new Map<string, ReturnType<typeof setTimeout>>();
  * sizes and margins. Only reading progress and bookmarks travel between devices.
  */
 function write(key: string, value: Partials): Promise<unknown> {
-  return db.settings.put({ key, value: value as Record<string, unknown>, updatedAt: Date.now() });
+  return deviceDb.settings.put({ key, value: value as Record<string, unknown>, updatedAt: Date.now() });
 }
 
 function persist(key: string, value: Partials) {

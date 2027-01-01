@@ -11,16 +11,19 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
+    "test:sync": "playwright test --config playwright.sync.config.ts",
     "fixture:generate": "node scripts/make-fixture.mjs",
     "icons": "node scripts/make-icons.mjs",
-    "cf:dev": "pnpm build && wrangler dev --port 8788 --var DEV_BYPASS:true",
+    "dev:sync": "pnpm build && node scripts/dev-sync.mjs",
     "cf:login": "wrangler login",
     "deploy": "pnpm build && wrangler deploy"
   },
   "dependencies": {
+    "@supabase/auth-js": "^2.121.0",
     "dexie": "^4.4.7",
     "dompurify": "^3.4.17",
     "fflate": "^0.8.3",
+    "jose": "^6.3.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

@@ -3,6 +3,7 @@ import { loadCustomFonts } from '../fonts/fonts.ts';
 import { bookIdFromPath } from '../location/location.ts';
 import { flushSettings, loadSettings, themeColors, useSettings } from '../store/settings.ts';
 import { flushSyncNow, probeSync } from '../sync/sync.ts';
+import { LegalPage } from './LegalPage.tsx';
 import { LibraryPage } from './library/LibraryPage.tsx';
 import { ReaderPage } from './reader/ReaderPage.tsx';
 import { useRoute } from './router.ts';
@@ -56,6 +57,8 @@ export function App() {
   }, []);
 
   if (!ready) return null;
+
+  if (route.pathname === '/privacy' || route.pathname === '/terms') return <LegalPage page={route.pathname === '/privacy' ? 'privacy' : 'terms'} />;
 
   const bookId = bookIdFromPath(route.pathname);
   if (bookId) return <ReaderPage key={bookId} bookId={bookId} search={route.search} />;

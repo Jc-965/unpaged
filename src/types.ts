@@ -32,6 +32,12 @@ export interface BookRecord {
   spineCount: number;
   /** Sum of `chars` over linear spine items. */
   totalChars: number;
+  /** True while the account has a complete copy on the server. Never set without an account. */
+  synced?: boolean;
+  /** Another device removed the book from the account. It stays here and is not uploaded again. */
+  removedElsewhere?: boolean;
+  /** The bookmarks have changed since they were last stored on the server. */
+  bookmarksPending?: boolean;
 }
 
 /** Reading order and table of contents. Loaded only when a book is opened. */
@@ -58,6 +64,8 @@ export interface ProgressRecord {
   chapterTitle?: string;
   /** Which device saved it, so another device can say where the position came from. */
   device?: string;
+  /** True when the server has this position. */
+  sent?: boolean;
 }
 
 export interface BookmarkRecord {

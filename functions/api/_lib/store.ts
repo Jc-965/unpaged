@@ -1,9 +1,7 @@
-import { listAll, type Kv } from './kv.ts';
-
 /**
- * Progress and bookmarks live behind this interface so they can sit in D1, which is strongly
- * consistent, while book files stay in KV. KV reads can lag writes by up to a minute, which is
- * fine for a 6 MB file that never changes and wrong for a position that changes every minute.
+ * Library cards, reading progress, and bookmarks in D1. Every row belongs to a user, and every
+ * query filters by that user's id. D1 is strongly consistent, so a position saved on one device is
+ * visible on the next read anywhere. Large files are in KV (see router.ts).
  */
 
 export interface ProgressRow {
@@ -17,47 +15,93 @@ export interface ProgressRow {
   device?: string;
 }
 
-export interface SyncStore {
-  getProgress(id: string): Promise<ProgressRow | null>;
-  listProgress(): Promise<ProgressRow[]>;
-  /** Stores the row unless the stored one is newer. Returns the winner. */
-  putProgress(row: ProgressRow): Promise<ProgressRow>;
-  getBookmarks(id: string): Promise<unknown[]>;
-  putBookmarks(id: string, list: unknown[]): Promise<void>;
-  deleteBook(id: string): Promise<void>;
+/** Sizes declared before an upload. They count toward the storage limits. */
+export interface BookSizes {
+  file: number;
+  cover: number;
+  structure: number;
 }
+
+export interface StorageLimits {
+  /** Bytes one user may store. */
+  user: number;
+  /** Bytes all users together may store. */
+  total: number;
+  /** Books one user may store. */
+  books: number;
+}
+
+export type Reservation = 'ok' | 'user-full' | 'site-full' | 'different-file';
 
 /** The subset of D1 the store uses. */
 export interface D1Like {
   prepare(query: string): {
     bind(...values: unknown[]): {
       first<T = Record<string, unknown>>(): Promise<T | null>;
-      run(): Promise<unknown>;
+      run(): Promise<{ meta: { changes: number } }>;
       all<T = Record<string, unknown>>(): Promise<{ results: T[] }>;
     };
   };
-  batch(statements: unknown[]): Promise<unknown>;
 }
 
 const SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS progress (
-    book_id TEXT PRIMARY KEY,
+  `CREATE TABLE IF NOT EXISTS user_books (
+    user_id TEXT NOT NULL,
+    book_id TEXT NOT NULL,
+    card TEXT NOT NULL,
+    file_bytes INTEGER NOT NULL,
+    cover_bytes INTEGER NOT NULL,
+    structure_bytes INTEGER NOT NULL,
+    uploaded INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, book_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS user_progress (
+    user_id TEXT NOT NULL,
+    book_id TEXT NOT NULL,
     spine INTEGER NOT NULL,
     offset INTEGER NOT NULL,
     percent REAL NOT NULL,
     updated_at INTEGER NOT NULL,
     snippet TEXT,
     chapter_title TEXT,
-    device TEXT
+    device TEXT,
+    PRIMARY KEY (user_id, book_id)
   )`,
-  `CREATE TABLE IF NOT EXISTS bookmarks (
-    book_id TEXT PRIMARY KEY,
+  `CREATE TABLE IF NOT EXISTS user_bookmarks (
+    user_id TEXT NOT NULL,
+    book_id TEXT NOT NULL,
     data TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
+    PRIMARY KEY (user_id, book_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS user_writes (
+    user_id TEXT NOT NULL PRIMARY KEY,
+    day INTEGER NOT NULL,
+    writes INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS closed_accounts (
+    user_id TEXT NOT NULL PRIMARY KEY,
+    closed_at INTEGER NOT NULL
   )`,
 ];
 
+const DAY_MS = 86_400_000;
+
+const BYTES = 'file_bytes + cover_bytes + structure_bytes';
+
 const schemaReady = new WeakMap<object, Promise<void>>();
+
+/** Creates the tables on the first query of each Worker instance. A failed attempt is tried again. */
+function ready(db: D1Like): Promise<void> {
+  let p = schemaReady.get(db);
+  if (!p) {
+    p = (async () => {
+      for (const sql of SCHEMA) await db.prepare(sql).bind().run();
+    })();
+    p.catch(() => schemaReady.delete(db));
+    schemaReady.set(db, p);
+  }
+  return p;
+}
 
 function rowToProgress(r: Record<string, unknown>): ProgressRow {
   const row: ProgressRow = {
@@ -73,145 +117,190 @@ function rowToProgress(r: Record<string, unknown>): ProgressRow {
   return row;
 }
 
-export class D1SyncStore implements SyncStore {
-  /** `legacy` is the KV namespace progress lived in before D1. Rows found there are copied over on first read. */
+/** One user's library. */
+export class UserStore {
   constructor(
     private readonly db: D1Like,
-    private readonly legacy?: Kv,
+    private readonly userId: string,
   ) {}
 
-  private async ready(): Promise<void> {
-    let p = schemaReady.get(this.db);
-    if (!p) {
-      p = (async () => {
-        for (const sql of SCHEMA) await this.db.prepare(sql).bind().run();
-      })();
-      schemaReady.set(this.db, p);
-    }
-    await p;
+  private async query(sql: string, ...values: unknown[]) {
+    await ready(this.db);
+    return this.db.prepare(sql).bind(this.userId, ...values);
   }
 
-  async getProgress(id: string): Promise<ProgressRow | null> {
-    await this.ready();
-    const r = await this.db.prepare('SELECT * FROM progress WHERE book_id = ?').bind(id).first();
-    if (r) return rowToProgress(r);
-    return this.migrateLegacy(id);
+  /* ---------- books ---------- */
+
+  async listBooks(): Promise<unknown[]> {
+    const { results } = await (await this.query('SELECT card FROM user_books WHERE user_id = ?1 AND uploaded = 1')).all<{ card: string }>();
+    return results.map((r) => JSON.parse(r.card) as unknown);
+  }
+
+  async getCard(bookId: string): Promise<unknown> {
+    const row = await (await this.query('SELECT card FROM user_books WHERE user_id = ?1 AND book_id = ?2 AND uploaded = 1', bookId)).first<{ card: string }>();
+    return row ? (JSON.parse(row.card) as unknown) : undefined;
+  }
+
+  /** Ids of every stored book, including uploads that did not finish. */
+  async bookIds(): Promise<string[]> {
+    const { results } = await (await this.query('SELECT book_id FROM user_books WHERE user_id = ?1')).all<{ book_id: string }>();
+    return results.map((r) => r.book_id);
+  }
+
+  async usedBytes(): Promise<number> {
+    const row = await (await this.query(`SELECT COALESCE(SUM(${BYTES}), 0) AS used FROM user_books WHERE user_id = ?1`)).first<{ used: number }>();
+    return Number(row?.used ?? 0);
+  }
+
+  /**
+   * Reserves space for a book before its files are uploaded. The limits are checked in the same
+   * statement that writes the row, so parallel uploads cannot pass them together. A book id is a
+   * hash of its file, so an existing book never changes its file size.
+   */
+  async reserveBook(bookId: string, card: unknown, sizes: BookSizes, limits: StorageLimits): Promise<Reservation> {
+    const bytes = sizes.file + sizes.cover + sizes.structure;
+    const { meta } = await (
+      await this.query(
+        `INSERT INTO user_books (user_id, book_id, card, file_bytes, cover_bytes, structure_bytes)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6
+         WHERE (SELECT COALESCE(SUM(${BYTES}), 0) FROM user_books WHERE user_id = ?1 AND book_id <> ?2) + ?7 <= ?8
+           AND (SELECT COUNT(*) FROM user_books WHERE user_id = ?1 AND book_id <> ?2) < ?9
+           AND (SELECT COALESCE(SUM(${BYTES}), 0) FROM user_books WHERE NOT (user_id = ?1 AND book_id = ?2)) + ?7 <= ?10
+         ON CONFLICT (user_id, book_id) DO UPDATE SET
+           card = excluded.card, cover_bytes = excluded.cover_bytes, structure_bytes = excluded.structure_bytes
+         WHERE user_books.file_bytes = excluded.file_bytes`,
+        bookId,
+        JSON.stringify(card),
+        sizes.file,
+        sizes.cover,
+        sizes.structure,
+        bytes,
+        limits.user,
+        limits.books,
+        limits.total,
+      )
+    ).run();
+    if (meta.changes > 0) return 'ok';
+    const existing = await this.sizes(bookId);
+    if (existing && existing.file !== sizes.file) return 'different-file';
+    const [used, ids] = [await this.usedBytes(), await this.bookIds()];
+    return used + bytes > limits.user || ids.length >= limits.books ? 'user-full' : 'site-full';
+  }
+
+  /** The sizes announced for a book, or undefined when the user has no such book. */
+  async sizes(bookId: string): Promise<BookSizes | undefined> {
+    const row = await (
+      await this.query('SELECT file_bytes AS file, cover_bytes AS cover, structure_bytes AS structure FROM user_books WHERE user_id = ?1 AND book_id = ?2', bookId)
+    ).first<{ file: number; cover: number; structure: number }>();
+    return row ? { file: row.file, cover: row.cover, structure: row.structure } : undefined;
+  }
+
+  /**
+   * Counts a request that writes to KV, whose free plan allows 1,000 writes a day for everyone
+   * together. Returns false once the user has reached `limit` for the day.
+   */
+  async countWrite(limit: number): Promise<boolean> {
+    const { meta } = await (
+      await this.query(
+        `INSERT INTO user_writes (user_id, day, writes) VALUES (?1, ?2, 1)
+         ON CONFLICT (user_id) DO UPDATE SET writes = CASE WHEN day = ?2 THEN writes + 1 ELSE 1 END, day = ?2
+         WHERE user_writes.day <> ?2 OR user_writes.writes < ?3`,
+        Math.floor(Date.now() / DAY_MS),
+        limit,
+      )
+    ).run();
+    return meta.changes > 0;
+  }
+
+  /** Makes a book visible to the user's other devices once its files are stored. */
+  async markUploaded(bookId: string): Promise<void> {
+    await (await this.query('UPDATE user_books SET uploaded = 1 WHERE user_id = ?1 AND book_id = ?2', bookId)).run();
+  }
+
+  async deleteBook(bookId: string): Promise<void> {
+    for (const table of ['user_books', 'user_progress', 'user_bookmarks']) {
+      await (await this.query(`DELETE FROM ${table} WHERE user_id = ?1 AND book_id = ?2`, bookId)).run();
+    }
+  }
+
+  /* ---------- account ---------- */
+
+  /**
+   * Stops all further changes to the account. A token that was issued earlier stays valid for up to
+   * an hour, so without this record another device could write data after the deletion.
+   */
+  async closeAccount(): Promise<void> {
+    await (await this.query('INSERT INTO closed_accounts (user_id, closed_at) VALUES (?1, ?2) ON CONFLICT (user_id) DO NOTHING', Date.now())).run();
+  }
+
+  async isClosed(): Promise<boolean> {
+    return (await (await this.query('SELECT 1 FROM closed_accounts WHERE user_id = ?1')).first()) !== null;
+  }
+
+  async deleteEverything(): Promise<void> {
+    for (const table of ['user_books', 'user_progress', 'user_bookmarks', 'user_writes']) {
+      await (await this.query(`DELETE FROM ${table} WHERE user_id = ?1`)).run();
+    }
+  }
+
+  /* ---------- progress ---------- */
+
+  async getProgress(bookId: string): Promise<ProgressRow | undefined> {
+    const row = await (await this.query('SELECT * FROM user_progress WHERE user_id = ?1 AND book_id = ?2', bookId)).first();
+    return row ? rowToProgress(row) : undefined;
   }
 
   async listProgress(): Promise<ProgressRow[]> {
-    await this.ready();
-    const { results } = await this.db.prepare('SELECT * FROM progress').bind().all();
-    const rows = results.map(rowToProgress);
-    if (this.legacy) {
-      const have = new Set(rows.map((r) => r.bookId));
-      const keys = await listAll(this.legacy, 'progress:');
-      for (const key of keys) {
-        const id = key.slice('progress:'.length);
-        if (have.has(id)) continue;
-        const migrated = await this.migrateLegacy(id);
-        if (migrated) rows.push(migrated);
-      }
-    }
-    return rows;
+    const { results } = await (await this.query('SELECT * FROM user_progress WHERE user_id = ?1')).all();
+    return results.map(rowToProgress);
   }
 
-  private async migrateLegacy(id: string): Promise<ProgressRow | null> {
-    if (!this.legacy) return null;
-    const old = (await this.legacy.get(`progress:${id}`, 'json')) as ProgressRow | null;
-    if (!old || typeof old.updatedAt !== 'number') return null;
-    const row = await this.putProgressRaw(old);
-    await this.legacy.delete(`progress:${id}`);
-    return row;
-  }
-
-  async putProgress(row: ProgressRow): Promise<ProgressRow> {
-    await this.ready();
-    // A device that pushes before its first read must not shadow a newer legacy row.
-    await this.migrateLegacy(row.bookId);
-    return this.putProgressRaw(row);
-  }
-
-  private async putProgressRaw(row: ProgressRow): Promise<ProgressRow> {
-    // The WHERE on the conflict clause makes newer-wins atomic inside the database.
-    await this.db
-      .prepare(
-        `INSERT INTO progress (book_id, spine, offset, percent, updated_at, snippet, chapter_title, device)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(book_id) DO UPDATE SET
+  /**
+   * Stores the row unless a newer one exists, and returns the row that is stored afterwards. Returns
+   * undefined when the user has no such book.
+   */
+  async putProgress(row: ProgressRow): Promise<ProgressRow | undefined> {
+    await (
+      await this.query(
+        `INSERT INTO user_progress (user_id, book_id, spine, offset, percent, updated_at, snippet, chapter_title, device)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+         WHERE EXISTS (SELECT 1 FROM user_books WHERE user_id = ?1 AND book_id = ?2)
+         ON CONFLICT (user_id, book_id) DO UPDATE SET
            spine = excluded.spine, offset = excluded.offset, percent = excluded.percent,
            updated_at = excluded.updated_at, snippet = excluded.snippet,
            chapter_title = excluded.chapter_title, device = excluded.device
-         WHERE excluded.updated_at > progress.updated_at`,
+         WHERE excluded.updated_at > user_progress.updated_at`,
+        row.bookId,
+        row.spine,
+        row.offset,
+        row.percent,
+        row.updatedAt,
+        row.snippet ?? null,
+        row.chapterTitle ?? null,
+        row.device ?? null,
       )
-      .bind(row.bookId, row.spine, row.offset, row.percent, row.updatedAt, row.snippet ?? null, row.chapterTitle ?? null, row.device ?? null)
-      .run();
-    const r = await this.db.prepare('SELECT * FROM progress WHERE book_id = ?').bind(row.bookId).first();
-    return r ? rowToProgress(r) : row;
+    ).run();
+    return this.getProgress(row.bookId);
   }
 
-  async getBookmarks(id: string): Promise<unknown[]> {
-    await this.ready();
-    const r = await this.db.prepare('SELECT data FROM bookmarks WHERE book_id = ?').bind(id).first<{ data: string }>();
-    if (!r) {
-      // Bookmarks saved before D1 move over on first read.
-      const old = this.legacy ? await this.legacy.get(`bookmarks:${id}`, 'json') : null;
-      if (Array.isArray(old) && old.length > 0) {
-        await this.putBookmarks(id, old);
-        await this.legacy?.delete(`bookmarks:${id}`);
-        return old;
-      }
-      return [];
-    }
-    try {
-      const parsed = JSON.parse(r.data) as unknown;
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
+  /* ---------- bookmarks ---------- */
+
+  async getBookmarks(bookId: string): Promise<unknown[]> {
+    const row = await (await this.query('SELECT data FROM user_bookmarks WHERE user_id = ?1 AND book_id = ?2', bookId)).first<{ data: string }>();
+    return row ? (JSON.parse(row.data) as unknown[]) : [];
   }
 
-  async putBookmarks(id: string, list: unknown[]): Promise<void> {
-    await this.ready();
-    await this.db
-      .prepare('INSERT INTO bookmarks (book_id, data, updated_at) VALUES (?, ?, ?) ON CONFLICT(book_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at')
-      .bind(id, JSON.stringify(list), Date.now())
-      .run();
-  }
-
-  async deleteBook(id: string): Promise<void> {
-    await this.ready();
-    await this.db.prepare('DELETE FROM progress WHERE book_id = ?').bind(id).run();
-    await this.db.prepare('DELETE FROM bookmarks WHERE book_id = ?').bind(id).run();
-  }
-}
-
-/** The previous layout, kept for deployments without a D1 binding. */
-export class KvSyncStore implements SyncStore {
-  constructor(private readonly kv: Kv) {}
-
-  async getProgress(id: string): Promise<ProgressRow | null> {
-    return ((await this.kv.get(`progress:${id}`, 'json')) as ProgressRow | null) ?? null;
-  }
-  async listProgress(): Promise<ProgressRow[]> {
-    const keys = await listAll(this.kv, 'progress:');
-    const rows = await Promise.all(keys.map((k) => this.kv.get(k, 'json') as Promise<ProgressRow | null>));
-    return rows.filter((r): r is ProgressRow => !!r);
-  }
-  async putProgress(row: ProgressRow): Promise<ProgressRow> {
-    const current = await this.getProgress(row.bookId);
-    if (current && current.updatedAt > row.updatedAt) return current;
-    await this.kv.put(`progress:${row.bookId}`, JSON.stringify(row));
-    return row;
-  }
-  async getBookmarks(id: string): Promise<unknown[]> {
-    const v = await this.kv.get(`bookmarks:${id}`, 'json');
-    return Array.isArray(v) ? v : [];
-  }
-  async putBookmarks(id: string, list: unknown[]): Promise<void> {
-    await this.kv.put(`bookmarks:${id}`, JSON.stringify(list));
-  }
-  async deleteBook(id: string): Promise<void> {
-    await this.kv.delete(`progress:${id}`);
-    await this.kv.delete(`bookmarks:${id}`);
+  /** Replaces the bookmarks of a book. Returns false when the user has no such book. */
+  async putBookmarks(bookId: string, data: string): Promise<boolean> {
+    const { meta } = await (
+      await this.query(
+        `INSERT INTO user_bookmarks (user_id, book_id, data)
+         SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM user_books WHERE user_id = ?1 AND book_id = ?2)
+         ON CONFLICT (user_id, book_id) DO UPDATE SET data = excluded.data`,
+        bookId,
+        data,
+      )
+    ).run();
+    return meta.changes > 0;
   }
 }

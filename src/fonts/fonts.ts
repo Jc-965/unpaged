@@ -1,4 +1,4 @@
-import { db } from '../store/db.ts';
+import { deviceDb } from '../store/db.ts';
 
 const registered = new Set<string>();
 
@@ -13,7 +13,7 @@ async function register(family: string, bytes: ArrayBuffer): Promise<void> {
 
 /** Loads every stored custom font. Failures are logged and skipped so one bad file cannot block the rest. */
 export async function loadCustomFonts(): Promise<string[]> {
-  const rows = await db.fonts.toArray();
+  const rows = await deviceDb.fonts.toArray();
   const names: string[] = [];
   for (const row of rows) {
     try {
@@ -32,16 +32,16 @@ export async function importFontFile(file: File, family?: string): Promise<strin
   if (!name) throw new Error('Font family name is empty');
   const bytes = await file.arrayBuffer();
   await register(name, bytes);
-  await db.fonts.put({ family: name, blob: new Blob([bytes], { type: file.type || 'font/ttf' }) });
+  await deviceDb.fonts.put({ family: name, blob: new Blob([bytes], { type: file.type || 'font/ttf' }) });
   return name;
 }
 
 export async function removeCustomFont(family: string): Promise<void> {
-  await db.fonts.delete(family);
+  await deviceDb.fonts.delete(family);
   for (const face of Array.from(document.fonts)) if (face.family === family) document.fonts.delete(face);
   registered.delete(family);
 }
 
 export async function listCustomFonts(): Promise<string[]> {
-  return (await db.fonts.toArray()).map((r) => r.family);
+  return (await deviceDb.fonts.toArray()).map((r) => r.family);
 }

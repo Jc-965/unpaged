@@ -3,12 +3,13 @@ import type { BookRecord, BookStructure, NavTarget, ProgressRecord } from '../..
 import { BookSession } from '../../epub/book-session.ts';
 import { buildReaderUrl, targetFromParams } from '../../location/location.ts';
 import { Reader, type ReaderHandle } from '../../reader/Reader.tsx';
+import { account } from '../../store/account.ts';
 import { getBook, getBookFile, getBookStructure } from '../../store/library.ts';
 import { db } from '../../store/db.ts';
 import { loadProgress } from '../../store/progress.ts';
 import { flushSettings, setSettingsBook } from '../../store/settings.ts';
 import { navigate } from '../router.ts';
-import { ensureBookFile, pullBookmarks, pullProgress, syncOn } from '../../sync/sync.ts';
+import { ensureBookFile, probeSync, pullProgress, pushProgress, syncBookmarks, syncOn } from '../../sync/sync.ts';
 import { MissingBook } from './MissingBook.tsx';
 import { ReaderChrome } from './ReaderChrome.tsx';
 
@@ -44,24 +45,35 @@ export function ReaderPage({ bookId, search }: Props) {
           setState({ kind: 'missing' });
           return;
         }
+        // A page opened directly at a book must know about sync first, or it would start from an older
+        // position than another device saved. A slow network delays the book for two seconds at most.
+        if (account) await Promise.race([probeSync(), new Promise((resolve) => setTimeout(resolve, 2000))]);
         const structure = await getBookStructure(bookId);
         let data = await getBookFile(bookId);
-        if (!data && syncOn()) {
+        if (!data && account) {
           // The book was imported on another device. Fetch its file once and keep it.
-          setState({ kind: 'loading', message: 'Downloading this book from your synced library…' });
+          setState({ kind: 'loading', message: 'Downloading this book from your account…' });
           data = await ensureBookFile(bookId);
         }
         if (cancelled) return;
+        if (structure && !data && account) {
+          setState({ kind: 'error', message: 'This book is not on this device yet. Check that you are online and signed in, then open it again.' });
+          return;
+        }
         if (!structure || !data) {
           setState({ kind: 'error', message: 'The stored book is incomplete. Remove it from the library and import it again.' });
           return;
         }
         let progress = await loadProgress(bookId);
         if (syncOn()) {
-          const [remote] = await Promise.all([pullProgress(bookId), pullBookmarks(bookId)]);
+          const [remote] = await Promise.all([pullProgress(bookId), syncBookmarks(bookId)]);
           if (remote && (!progress || remote.updatedAt > progress.updatedAt)) {
             progress = remote;
             await db.progress.put(remote);
+          } else if (progress && !progress.sent) {
+            // Leaving the library can interrupt the sync that sends this position. Without it, another
+            // device would start at the beginning until the reader scrolls here.
+            pushProgress(progress, true);
           }
         }
         if (cancelled) return;
@@ -120,7 +132,7 @@ export function ReaderPage({ bookId, search }: Props) {
   return (
     <>
       <Reader ref={readerRef} book={book} structure={structure} session={session} initialTarget={initialTarget} initialSnippet={initialSnippet} />
-      <ReaderChrome book={book} structure={structure} session={session} readerRef={readerRef} />
+      <ReaderChrome book={book} structure={structure} session={session} readerRef={readerRef} openedAt={progress?.updatedAt ?? 0} />
     </>
   );
 }

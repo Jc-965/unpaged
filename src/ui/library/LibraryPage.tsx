@@ -4,8 +4,9 @@ import { buildReaderUrl } from '../../location/location.ts';
 import { importEpub, listBooks, listProgress, QuotaError, removeBook } from '../../store/library.ts';
 import { navigate } from '../router.ts';
 import { BookCard } from './BookCard.tsx';
-import { pullAllProgress, pullLibrary, useSyncStatus } from '../../sync/sync.ts';
-import { SyncBadge } from './SyncBadge.tsx';
+import { guestBookCount, moveGuestLibrary } from '../../store/guest.ts';
+import { syncLatest, syncLibrary, syncProgress, useSyncStatus } from '../../sync/sync.ts';
+import { AccountMenu, SyncLine } from './AccountMenu.tsx';
 
 interface Notice {
   kind: 'info' | 'error';
@@ -24,34 +25,39 @@ export function LibraryPage() {
   const inputRef = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
   const sync = useSyncStatus();
+  const uploading = sync.state === 'on' ? sync.uploading : undefined;
+  const [guestBooks, setGuestBooks] = useState(0);
+  const [moving, setMoving] = useState(false);
 
   const refresh = useCallback(async () => {
-    const [b, p] = await Promise.all([listBooks(), listProgress()]);
+    const [b, p, g] = await Promise.all([listBooks(), listProgress(), guestBookCount()]);
     setBooks(b);
     setProgress(p);
+    setGuestBooks(g);
     setLoading(false);
   }, []);
 
+  // An upload that starts or ends also changes what the cards show.
   useEffect(() => {
     void refresh();
-  }, [refresh]);
+  }, [refresh, uploading]);
 
   // Coming back to the tab: progress made on another device shows on the cards.
   useEffect(() => {
     if (sync.state !== 'on') return;
     const onVisible = () => {
       if (document.visibilityState !== 'visible') return;
-      pullAllProgress().then(() => refresh()).catch(() => undefined);
+      syncProgress().then(() => refresh()).catch(() => undefined);
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
   }, [sync.state, refresh]);
 
-  // Once the sync probe says the API is on, pull books and progress from other devices.
+  // Once the user is known to be signed in, exchange books and progress with the account.
   useEffect(() => {
     if (sync.state !== 'on') return;
     let cancelled = false;
-    pullLibrary().then(() => {
+    syncLibrary().then(() => {
       if (!cancelled) void refresh();
     });
     return () => {
@@ -86,6 +92,19 @@ export function LibraryPage() {
     [refresh],
   );
 
+  const addGuestBooks = async () => {
+    setMoving(true);
+    try {
+      await moveGuestLibrary();
+      await refresh();
+      await syncLatest();
+    } catch (err) {
+      setNotice({ kind: 'error', text: `Could not add every book: ${err instanceof Error ? err.message : String(err)}` });
+    }
+    setMoving(false);
+    await refresh();
+  };
+
   const onDrop = (e: DragEvent) => {
     e.preventDefault();
     dragDepth.current = 0;
@@ -117,15 +136,15 @@ export function LibraryPage() {
       onDragEnter={onDragEnter}
       onDragLeave={onDragLeave}
     >
-      <header className="mx-auto flex max-w-6xl items-end justify-between gap-4 px-5 pt-10 pb-6 sm:px-6 sm:pt-12">
+      <header className="mx-auto flex max-w-6xl flex-col gap-4 px-5 pt-10 pb-6 sm:flex-row sm:items-end sm:justify-between sm:px-6 sm:pt-12">
         <div>
           <h1 className="text-3xl font-semibold tracking-tight">Library</h1>
           <p className="mt-1 flex flex-wrap items-center gap-x-3 text-sm" style={{ color: 'var(--muted)' }}>
             <span>{books.length === 0 ? 'No books yet.' : `${books.length} ${books.length === 1 ? 'book' : 'books'}`}</span>
-            <SyncBadge status={sync} />
+            <SyncLine status={sync} />
           </p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center justify-between gap-3">
           <input
             ref={inputRef}
             type="file"
@@ -146,8 +165,26 @@ export function LibraryPage() {
           >
             {importing ? `Importing ${importing}…` : 'Import EPUB'}
           </button>
+          <AccountMenu status={sync} />
         </div>
       </header>
+
+      {sync.state === 'on' && (guestBooks > 0 || moving) && (
+        <div className="mx-auto max-w-6xl px-5 pb-3 sm:px-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border px-4 py-2 text-sm" style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}>
+            <span>
+              {moving
+                ? 'Adding your books to your account…'
+                : `You imported ${guestBooks} ${guestBooks === 1 ? 'book' : 'books'} in this browser before signing in.`}
+            </span>
+            {!moving && (
+              <button type="button" className="font-medium hover:underline" style={{ color: 'var(--accent)' }} onClick={() => void addGuestBooks()}>
+                Add to my account
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {notice && (
         <div className="mx-auto max-w-6xl px-6">
@@ -181,7 +218,7 @@ export function LibraryPage() {
           >
             <span className="text-lg font-medium">Drop an EPUB here</span>
             <span className="mt-2 text-sm" style={{ color: 'var(--muted)' }}>
-              or click to choose a file. Books never leave your browser.
+              or click to choose a file. {sync.state === 'on' ? 'It is uploaded to your account.' : 'It stays in this browser.'}
             </span>
           </button>
         ) : (
@@ -191,6 +228,7 @@ export function LibraryPage() {
                 <BookCard
                   book={book}
                   progress={progress.get(book.id)}
+                  note={sync.state !== 'on' || book.synced ? undefined : uploading === book.id ? 'Uploading…' : 'Only on this device'}
                   onOpen={() => navigate(buildReaderUrl(book.id))}
                   onRemove={() => void onRemove(book)}
                 />

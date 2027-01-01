@@ -4,6 +4,8 @@ import type { BookRecord, ProgressRecord } from '../../types.ts';
 interface Props {
   book: BookRecord;
   progress: ProgressRecord | undefined;
+  /** Sync state worth mentioning, such as a book that is not in the account yet. */
+  note?: string | undefined;
   onOpen: () => void;
   onRemove: () => void;
 }
@@ -17,7 +19,7 @@ export function describeLastRead(updatedAt: number, now = Date.now()): string {
   return new Date(updatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
-export function BookCard({ book, progress, onOpen, onRemove }: Props) {
+export function BookCard({ book, progress, note, onOpen, onRemove }: Props) {
   const coverUrl = useMemo(() => (book.cover ? URL.createObjectURL(new Blob([book.cover.data], { type: book.cover.type })) : undefined), [book.cover]);
   useEffect(() => () => {
     if (coverUrl) URL.revokeObjectURL(coverUrl);
@@ -63,6 +65,11 @@ export function BookCard({ book, progress, onOpen, onRemove }: Props) {
             ? `${percent}% · ${progress.chapterTitle ?? `Section ${progress.spine + 1}`} · ${describeLastRead(progress.updatedAt)}`
             : `${book.spineCount} sections · not started`}
         </div>
+        {note && (
+          <div className="mt-1 text-xs" style={{ color: 'var(--accent)' }}>
+            {note}
+          </div>
+        )}
       </div>
       <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
         <button

@@ -6,7 +6,7 @@ import { useReaderStatus } from '../../reader/reader-status.ts';
 import { addBookmark, findBookmarkNear, removeBookmark } from '../../store/bookmarks.ts';
 import { useSettings } from '../../store/settings.ts';
 import { deviceName } from '../../sync/device.ts';
-import { pullProgress, syncOn } from '../../sync/sync.ts';
+import { pullProgress, syncOn, useSyncStatus } from '../../sync/sync.ts';
 import { navigate } from '../router.ts';
 import { BookmarksPanel } from './BookmarksPanel.tsx';
 import { Drawer } from './Drawer.tsx';
@@ -26,6 +26,8 @@ interface Props {
   structure: BookStructure;
   session: BookSession;
   readerRef: RefObject<ReaderHandle | null>;
+  /** When the position that the book opened at was saved, or 0 for a book without one. */
+  openedAt: number;
 }
 
 const TOOLBAR_HIDE_MS = 2500;
@@ -43,7 +45,7 @@ const SCROLL_GRACE_MS = 800;
  * Toolbar visibility: scrolling hides it, a mouse movement shows it for a moment, a tap on the
  * text toggles it on touch screens, and it stays while a panel is open or the pointer rests on it.
  */
-export function ReaderChrome({ book, structure, session, readerRef }: Props) {
+export function ReaderChrome({ book, structure, session, readerRef, openedAt }: Props) {
   const status = useReaderStatus();
   const settings = useSettings();
   const [panel, setPanel] = useState<Panel | null>(null);
@@ -120,10 +122,12 @@ export function ReaderChrome({ book, structure, session, readerRef }: Props) {
     };
   }, [showToolbar]);
 
-  // Coming back to the tab: if another device read further in the meantime, continue there.
-  const lastSeenRemote = useRef(Date.now());
+  // If another device read further, continue there. This is checked when the tab comes back to the
+  // foreground, and when sync starts after the book has already opened on a slow connection.
+  const syncState = useSyncStatus().state;
+  const lastSeenRemote = useRef(openedAt);
   useEffect(() => {
-    const onVisible = async () => {
+    const followOtherDevice = async () => {
       if (document.visibilityState !== 'visible' || !syncOn()) return;
       const remote = await pullProgress(book.id);
       if (!remote || remote.updatedAt <= lastSeenRemote.current) return;
@@ -135,9 +139,10 @@ export function ReaderChrome({ book, structure, session, readerRef }: Props) {
       readerRef.current?.navigateTo({ spine: remote.spine, offset: remote.offset });
       setToast(`Continuing from your ${remote.device}`);
     };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
-  }, [book.id, readerRef]);
+    void followOtherDevice();
+    document.addEventListener('visibilitychange', followOtherDevice);
+    return () => document.removeEventListener('visibilitychange', followOtherDevice);
+  }, [book.id, readerRef, syncState]);
 
   // The return chip appears for a while after each jump.
   useEffect(() => {

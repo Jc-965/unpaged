@@ -2,8 +2,9 @@ import type { BookRecord, BookStructure, ProgressRecord } from '../types.ts';
 import { hashBuffer } from '../epub/hash.ts';
 import { parseBook } from '../epub/parse-book.ts';
 import { openBookSource } from '../epub/worker-source.ts';
-import { db } from './db.ts';
-import { deleteRemoteBook, pushBook } from '../sync/sync.ts';
+import { db, deviceDb } from './db.ts';
+import { account } from './account.ts';
+import { cancelRemoval, removalRecord, sendRemovals, uploadBook } from '../sync/sync.ts';
 
 export interface ImportResult {
   book: BookRecord;
@@ -41,6 +42,7 @@ export async function importEpub(file: File | Blob): Promise<ImportResult> {
     // A book pulled from another device has its card but not its bytes. Importing the same file
     // here stores them, so the reader does not have to download what the user already has.
     if (!(await db.files.get(id))) await db.files.put({ bookId: id, data: buffer.slice(0) });
+    if (!existing.synced) void uploadBook(id);
     return { book: existing, duplicate: true };
   }
 
@@ -52,6 +54,7 @@ export async function importEpub(file: File | Blob): Promise<ImportResult> {
     const book: BookRecord = { ...parsed.card, id, addedAt: Date.now(), fileSize: data.byteLength };
     const structure: BookStructure = { bookId: id, ...parsed.structure };
     void requestPersistentStorage();
+    await cancelRemoval(id);
     try {
       await db.transaction('rw', db.books, db.structure, db.files, async () => {
         await db.books.put(book);
@@ -62,7 +65,7 @@ export async function importEpub(file: File | Blob): Promise<ImportResult> {
       if (isQuotaError(err)) throw new QuotaError(data.byteLength);
       throw err;
     }
-    void pushBook(book, structure, data);
+    void uploadBook(id);
     return { book, duplicate: false };
   } finally {
     source.close();
@@ -104,7 +107,8 @@ export async function removeBook(id: string): Promise<void> {
     await db.files.delete(id);
     await db.progress.delete(id);
     await db.bookmarks.where('bookId').equals(id).delete();
-    await db.settings.delete(`book:${id}`);
+    if (account) await db.settings.put(removalRecord(id));
   });
-  void deleteRemoteBook(id);
+  await deviceDb.settings.delete(`book:${id}`);
+  void sendRemovals();
 }

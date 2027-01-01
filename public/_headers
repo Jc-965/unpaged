@@ -1,0 +1,6 @@
+# Limits what a page can load. Book content is sanitized before it is shown, and this policy stops a
+# script that gets past the sanitizer. Change the Supabase address if your project uses its own domain.
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' blob: data:; connect-src 'self' https://*.supabase.co; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  Referrer-Policy: strict-origin-when-cross-origin
+  X-Content-Type-Options: nosniff
