@@ -8,6 +8,8 @@ import { guestBookCount, moveGuestLibrary } from '../../store/guest.ts';
 import { syncLatest, syncLibrary, syncProgress, useSyncStatus } from '../../sync/sync.ts';
 import { AccountMenu, SyncLine } from './AccountMenu.tsx';
 
+const SAMPLE_URL = '/sample/the-time-machine.epub';
+
 interface Notice {
   kind: 'info' | 'error';
   text: string;
@@ -91,6 +93,21 @@ export function LibraryPage() {
     },
     [refresh],
   );
+
+  /** Imports the book that comes with the app and opens it, for visitors who have no EPUB file at hand. */
+  const openSample = async () => {
+    setImporting('The Time Machine');
+    try {
+      const res = await fetch(SAMPLE_URL);
+      if (!res.ok) throw new Error(`The server answered with status ${res.status}`);
+      const { book } = await importEpub(await res.blob());
+      navigate(buildReaderUrl(book.id));
+    } catch (err) {
+      const text = err instanceof QuotaError ? err.message : 'Could not load the sample book. Check your connection and try again.';
+      setNotice({ kind: 'error', text });
+      setImporting(null);
+    }
+  };
 
   const addGuestBooks = async () => {
     setMoving(true);
@@ -210,17 +227,31 @@ export function LibraryPage() {
 
       <main className="mx-auto max-w-6xl px-5 py-6 sm:px-6">
         {loading ? null : books.length === 0 ? (
-          <button
-            type="button"
-            onClick={() => inputRef.current?.click()}
-            className="flex w-full flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-24 text-center"
-            style={{ borderColor: dragging ? 'var(--accent)' : 'var(--border)' }}
-          >
-            <span className="text-lg font-medium">Drop an EPUB here</span>
-            <span className="mt-2 text-sm" style={{ color: 'var(--muted)' }}>
-              or click to choose a file. {sync.state === 'on' ? 'It is uploaded to your account.' : 'It stays in this browser.'}
-            </span>
-          </button>
+          <div className="text-center">
+            <button
+              type="button"
+              onClick={() => inputRef.current?.click()}
+              className="flex w-full flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-24 text-center"
+              style={{ borderColor: dragging ? 'var(--accent)' : 'var(--border)' }}
+            >
+              <span className="text-lg font-medium">Drop an EPUB here</span>
+              <span className="mt-2 text-sm" style={{ color: 'var(--muted)' }}>
+                or click to choose a file. {sync.state === 'on' ? 'It is uploaded to your account.' : 'It stays in this browser.'}
+              </span>
+            </button>
+            <p className="mt-8 text-sm" style={{ color: 'var(--muted)' }}>
+              Don&rsquo;t have an EPUB? Start with <cite>The Time Machine</cite> by H. G. Wells.
+            </p>
+            <button
+              type="button"
+              onClick={() => void openSample()}
+              disabled={importing !== null}
+              className="mt-3 rounded-md border px-4 py-2 text-sm font-medium disabled:opacity-60"
+              style={{ borderColor: 'var(--border)', background: 'var(--surface)' }}
+            >
+              Try a sample book
+            </button>
+          </div>
         ) : (
           <ul className="grid grid-cols-2 gap-x-4 gap-y-7 sm:grid-cols-3 sm:gap-6 md:grid-cols-4 lg:grid-cols-5">
             {books.map((book) => (

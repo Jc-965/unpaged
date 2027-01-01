@@ -2,6 +2,30 @@ import { expect, test } from '@playwright/test';
 import { FIXTURE, currentLocation, firstVisibleText, importBook, waitForProgressWrite, waitForReady, wheelThrough } from './helpers.ts';
 
 test.describe('library', () => {
+  test('a visitor without a file can open the sample book and continue it later', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Try a sample book' }).click();
+    await page.waitForURL(/\/read\/[0-9a-f]{32}/);
+    await waitForReady(page);
+    await expect(page.getByRole('heading', { name: 'The Time Machine' })).toBeVisible();
+    await wheelThrough(page, 12, 800);
+    await expect(page.getByText('The Time Traveller (for so it will be convenient to speak of him)')).toBeAttached();
+    await waitForProgressWrite(page);
+
+    await page.goto('/');
+    await expect(page.locator('li')).toHaveCount(1);
+    await expect(page.getByRole('button', { name: 'Continue reading' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Try a sample book' })).toHaveCount(0);
+  });
+
+  test('explains when the sample book cannot be loaded', async ({ page }) => {
+    await page.route('**/sample/*.epub', (route) => route.abort());
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Try a sample book' }).click();
+    await expect(page.getByText('Could not load the sample book. Check your connection and try again.')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Try a sample book' })).toBeEnabled();
+  });
+
   test('saves progress, shows it on the card, and Continue reading returns to the same line', async ({ page }) => {
     await importBook(page);
     await wheelThrough(page, 35, 800);
