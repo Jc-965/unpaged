@@ -1,86 +1,80 @@
-# Reader design
+# Unpaged design
 
-This document is the architecture and spec for a local-first, browser-based
-EPUB reader built around continuous vertical scrolling. It records the decisions
-the implementation must follow. Where a decision has a known tradeoff, the
-tradeoff is stated next to it.
+Unpaged is a local-first EPUB reader built around continuous vertical scrolling. This
+document explains its architecture, the data it stores, and the reasons for the main
+decisions. The setup and usage instructions are in the [README](../README.md), and the
+optional deployment with accounts is described in [deploy.md](deploy.md).
 
-## 1. Goals and non-goals
+## 1. Goals and scope
 
-The reader must scroll through an entire EPUB like one long web page, keep a
-stable text position across reloads and typography changes, represent every
-position as a URL, and store books and progress in IndexedDB. It must stay smooth
-on books with more than a thousand chapters. The two reference fixtures in
-`fixtures/` have 864 and 1182 spine items.
+- Scroll through an entire EPUB like one long web page.
+- Keep the same text position across reloads, window resizes, and typography changes.
+- Give every position a URL.
+- Stay smooth in books with more than a thousand chapters.
+- Work without a server. Books and progress are stored in IndexedDB, and sync is an
+  optional addition.
 
-Out of scope: accounts, sync, DRM, pagination, annotations beyond bookmarks,
-mobile layouts beyond basic responsiveness.
+Digital rights management (DRM), pagination, highlights, and notes are outside the scope.
 
 ## 2. Stack
 
 | Concern | Choice | Reason |
 |---|---|---|
-| UI | React 19, TypeScript strict, Vite | Spec default, fast dev loop |
+| UI | React 19, TypeScript strict, Vite | Component model for the controls around the book, and a fast development loop |
 | Styling | Tailwind CSS 4 for chrome, CSS custom properties for book text | Typography changes must be one style recalculation, not a React render |
 | Storage | Dexie 4 over IndexedDB | Small, typed, handles versioning |
 | ZIP | fflate | Small, fast, works in a worker |
 | Sanitizing | DOMPurify | Standard, configurable |
 | Tests | Vitest with jsdom, fake-indexeddb, Playwright for end-to-end | Unit tests for pure logic, browser tests for scrolling and restoration |
-| Routing | A 60-line router over the History API | Two routes. A router library would re-render on every `replaceState` during scrolling |
+| Routing | A small router over the History API | Two routes. A router library would add re-renders to every history update |
 
-EPUB.js is not used. Its rendering model is iframe-per-section with its own
-pagination and scroll management, which conflicts with a single native scroll
-surface.
+EPUB.js is not used. It renders each section in an iframe and manages pagination and
+scrolling itself, which conflicts with a single native scroll surface.
 
 ## 3. Module boundaries
 
 ```
 src/
-├── epub/                   EPUB parsing and resource access (no DOM rendering)
-│   ├── container.ts        container.xml → OPF path
-│   ├── opf.ts              OPF → metadata, manifest, spine
-│   ├── toc.ts              nav.xhtml or toc.ncx → TocEntry[]
-│   ├── hash.ts             SHA-256 of the file → bookId
-│   ├── text.ts             tag stripping for text lengths and search
-│   ├── book-worker.ts      Web Worker: holds unzipped files, serves bytes, searches
-│   └── book-session.ts     Main-thread client for the worker, blob URL cache
+├── epub/                   EPUB parsing and resource access, without rendering
+│   ├── container.ts        container.xml to the package document path
+│   ├── opf.ts              Package document to metadata, manifest, and spine
+│   ├── toc.ts              Navigation document or NCX to TocEntry[]
+│   ├── text.ts             Tag stripping for text lengths and search
+│   ├── hash.ts             SHA-256 of the file to a book id
+│   ├── parse-book.ts       Builds the library record for an opened file
+│   ├── book-worker.ts      Web Worker that holds the unzipped files
+│   ├── worker-source.ts    Main-thread client for the worker
+│   ├── book-source.ts      Source interface, inline implementation, search
+│   └── book-session.ts     Chapter cache and blob URLs
 │
-├── content/                Chapter HTML → safe, styled DOM fragments
-│   ├── process-chapter.ts  DOMParser, DOMPurify, link and image rewriting
-│   └── css-filter.ts       Publisher CSS → allowlisted, scoped CSS
+├── content/                Chapter markup to sanitized, styled HTML
+│   ├── process-chapter.ts  Parsing, sanitizing, link and image rewriting
+│   ├── css-filter.ts       Publisher CSS to allowlisted, scoped CSS
+│   └── image-size.ts       Image dimensions from file headers
 │
 ├── location/               Reading positions, independent of React
-│   ├── location.ts         Location type, URL encode and decode
-│   ├── text-anchor.ts      DOM ↔ character offset mapping
-│   └── visible-anchor.ts   Find the first visible text position in the viewport
+│   ├── location.ts         URL encoding and decoding
+│   ├── text-anchor.ts      DOM positions to character offsets and back
+│   └── visible-anchor.ts   First visible text position in the viewport
 │
 ├── reader/                 Rendering and virtualization
-│   ├── layout-model.ts     Heights, prefix sums, estimates, compensation
-│   ├── window-policy.ts    Which spine indices are mounted
-│   ├── Reader.tsx          Orchestrates sections, observers, restoration
+│   ├── layout-model.ts     Heights, estimates, prefix sums, compensation
+│   ├── window-policy.ts    Which sections hold content
+│   ├── Reader.tsx          Sections, observers, restoration, scroll tracking
 │   ├── ChapterSection.tsx  One spine item, memoized
-│   └── use-scroll-tracker.ts  Current chapter and debounced anchor updates
+│   └── reader-status.ts    Progress published to the toolbar and status bar
 │
-├── store/                  Persistence
-│   ├── db.ts               Dexie schema
-│   ├── library.ts          Import, list, remove books
-│   ├── progress.ts         Debounced progress saves
-│   ├── bookmarks.ts
-│   └── settings.ts         Global and per-book settings, useSyncExternalStore
-│
-├── ui/                     Application chrome
-│   ├── App.tsx, router.ts
-│   ├── library/            Library page, import drop zone, book cards
-│   └── reader/             Toolbar, TOC, bookmarks, search, settings panel, status bar
-│
-└── fonts/                  Custom font files via the FontFace API
+├── store/                  Dexie schema, library, progress, bookmarks, settings
+├── sync/                   Sign-in session and optional sync with the account
+├── fonts/                  Imported font files through the FontFace API
+└── ui/                     Library page, toolbar, panels, and settings
 ```
 
-Rules that keep the boundaries honest:
+The modules follow four rules:
 
 - `epub/` and `location/` never import React.
 - `reader/layout-model.ts` and `reader/window-policy.ts` are pure and unit tested.
-- Only `reader/Reader.tsx` touches `window.scrollTo`.
+- Only `reader/Reader.tsx` scrolls the book.
 - Only `store/progress.ts` writes to the `progress` table.
 
 ## 4. Data model
@@ -97,6 +91,7 @@ interface BookRecord {
   cover?: { data: ArrayBuffer; type: string };
   spineCount: number;
   totalChars: number;      // sum of chars over linear spine items
+  synced?: boolean;        // the account's copy on the server is complete
 }
 
 // Reading order and table of contents. Loaded only when a book is opened.
@@ -117,13 +112,14 @@ interface ProgressRecord {
   bookId: string; spine: number; offset: number; percent: number; updatedAt: number;
   snippet?: string;        // text at the offset, used to re-find the position if the text shifts
   chapterTitle?: string;
+  device?: string;         // name of the device that saved it, for sync
 }
 
 interface BookmarkRecord { id?: number; bookId: string; spine: number; offset: number; snippet: string; createdAt: number }
 
 interface FileRecord { bookId: string; data: ArrayBuffer }    // the raw EPUB
 
-interface SettingsRecord { key: 'global' | `book:${string}`; value: Partial<ReaderSettings> }
+interface SettingsRecord { key: string; value: Partial<ReaderSettings>; updatedAt?: number }  // 'global' or 'book:{id}'
 
 interface FontRecord { family: string; blob: Blob }
 ```
@@ -141,9 +137,8 @@ fonts:     'family'
 ```
 
 The raw EPUB is stored once as an ArrayBuffer (Blobs do not round-trip through
-every IndexedDB implementation). Opening a book unzips it in the worker.
-Unzipping a 6.5 MB fixture takes well under a second and avoids storing more
-than a thousand small records per book. `removeBook` deletes from all six
+every IndexedDB implementation). Opening a book unzips it in the worker, which
+avoids storing more than a thousand small records for a long book. `removeBook` deletes from all six
 book-keyed tables in one transaction. The first import calls
 `navigator.storage.persist()` so the browser does not evict the library under
 storage pressure, and a quota failure is reported with the file size.
@@ -237,7 +232,9 @@ it first (section 7.3).
 
 When restoring saved progress, the stored snippet is compared with the text at
 the offset. If they differ (the sanitizer or the book changed), the nearest
-occurrence of the snippet wins. Deep links carry no snippet and resolve the
+occurrence of the snippet wins. Snippets are stored with collapsed whitespace and
+offsets count the original text, so the search allows any run of whitespace between
+the snippet's words. Deep links carry no snippet and resolve the
 offset as given.
 
 ## 6. EPUB processing
@@ -259,8 +256,8 @@ offset as given.
 
 ### 6.2 Opening
 
-The reader page loads `BookRecord` and `FileRecord`, transfers the Blob's
-buffer to a fresh worker, and waits for `ready`. The worker keeps the file map
+The reader page loads `BookRecord`, `BookStructure`, and `FileRecord`, transfers the
+file's buffer to a fresh worker, and waits for `ready`. The worker keeps the file map
 for the session. Closing the reader terminates the worker and revokes blob URLs.
 
 ### 6.3 Chapter processing (main thread)
@@ -377,7 +374,7 @@ estimate if it has never been measured.
 
 ### 7.3 Window policy
 
-Two `IntersectionObserver`s watch every section with the viewport as root.
+Two `IntersectionObserver`s watch every section with the scroller as root.
 The near observer uses `rootMargin: 300% 0px`. The far observer uses
 `rootMargin: 600% 0px`. `window-policy.ts` is level-triggered: it records the
 current near and far state of every section from observer entries and derives
@@ -422,7 +419,7 @@ does not twitch on every mount.
 A single `ResizeObserver` watches every section. Its callback runs after
 layout and before paint. For each content section whose height changed, if the
 section lies entirely above the viewport top the delta joins a running
-adjustment, applied once with `window.scrollBy`. Image loads, font arrival,
+adjustment, applied to the scroller once. Image loads, font arrival,
 and late reflows flow through this path. Mounts and unmounts are compensated
 synchronously in the layout effect that inserts or removes the content, so a
 remount of a measured chapter (which produces no resize entry) still keeps the
@@ -483,7 +480,7 @@ by a screen on each reopen.
 ### 7.6 Scroll tracking
 
 One passive `scroll` listener schedules a `requestAnimationFrame` callback
-that reads `scrollY` only. It binary searches `tops` to find the current spine
+that reads the scroll offset only. It binary searches `tops` to find the current spine
 index, publishes the chapter fraction to the status store at most every
 250 ms, and resets a 200 ms timer. Nothing in the frame touches the DOM or the
 scroll position, because a programmatic scroll during a touch fling ends the
@@ -510,10 +507,10 @@ page (keyed by book id) so no stale session survives.
 
 ```ts
 interface ReaderSettings {
-  fontFamily: string;          // CSS family list, default "Verdana, sans-serif"
+  fontFamily: string;          // CSS family list, default "Verdana, Geneva, sans-serif"
   fontSize: number;            // px, default 18
   fontWeight: number;          // 300..700, default 400
-  lineHeight: number;          // unitless, default 1.6
+  lineHeight: number;          // unitless, default 1.65
   letterSpacing: number;       // em, default 0
   wordSpacing: number;         // em, default 0
   paragraphSpacing: number;    // em, default 0.9
@@ -524,7 +521,7 @@ interface ReaderSettings {
   maxLineChars: number;        // caps paragraph width in ch, 0 means off
   columnWidth: number;         // px, default 720. 0 means full width
   sideMargin: number;          // px, default 24
-  verticalPadding: number;     // px, default 48
+  verticalPadding: number;     // px, default 64
   chapterSpacing: number;      // px between chapters, default 96
   theme: 'light' | 'dark' | 'sepia' | 'custom';
   customBackground: string; customText: string; accent: string;
@@ -569,7 +566,7 @@ author, percent read, a progress bar, "Continue" and "Remove" actions, an
 import button, and whole-page drag-and-drop with a visible drop state.
 Duplicate imports show a notice and open the existing book.
 
-Reader at `/read/:bookId`: the reading column only. The top bar holds back to
+Reading page at `/read/:bookId`: the reading column only. The top bar holds back to
 library, book title, chapter title, and buttons for contents, bookmarks,
 search, settings, and fullscreen, as icons on narrow screens and icons with
 labels on wide ones. Scrolling hides the bar. A mouse movement shows it for
@@ -581,9 +578,11 @@ bar sits at the top edge, and a status strip along the bottom shows chapter
 progress, book percent, and time remaining when `showProgress` is on.
 
 Keyboard: `t` contents, `b` add bookmark, `B` bookmarks list, `/` search,
-`,` settings, `f` fullscreen, `[` and `]` previous and next chapter,
+`,` settings, `f` fullscreen, `[` and `]` or the left and right arrow keys for the
+previous and next chapter,
 `Escape` close panel, `u` return to the position before the last jump.
-Native keys (space, arrows, Page Up and Down, Home, End) are untouched.
+Space, the up and down arrows, Page Up, Page Down, Home, and End keep their native
+behavior.
 
 Return to last position: any jump records the anchor before the jump. A chip
 "Back to where you were" appears for 10 s and `u` triggers it.
@@ -593,7 +592,80 @@ that keeps the requested `chapter` and `loc`. After import, if the hash
 matches, the reader opens at that location. If it does not match, the page says
 so and offers to open the imported book from its start.
 
-## 10. Testing
+## 10. Accounts and sync
+
+Sync is an addition to the local library and never a requirement. The app asks the server for its
+configuration once per visit. A static host has no such endpoint, so sync stays off there and the
+sign-in client is never downloaded.
+
+### 10.1 Identity
+
+Supabase Auth handles the sign-in with Google and gives the browser a short-lived access token.
+The Worker verifies the token's signature with the project's public keys, and checks its issuer,
+audience, expiry, and role. The user id comes only from the verified token. A request cannot name
+another user.
+
+Libraries are stored in Cloudflare because the Worker already serves the app, and because the
+free Supabase plan pauses a project that is rarely used. Nobody can sign in or renew their hourly
+session while the project is paused, so sync stops. The stored libraries are not affected, and the
+books in each browser can still be read.
+
+### 10.2 Server data
+
+| Store | Contents | Key |
+|---|---|---|
+| D1 | Library cards and file sizes, progress, bookmarks | `(user_id, book_id)` in every table |
+| KV | EPUB files, covers, and reading order | `users/{user}/{kind}/{book}` |
+
+D1 returns the latest write immediately, which matters for a position that changes every few
+seconds. A KV read can be up to a minute behind, which is fine for files that never change.
+
+An upload has three steps. The first request sends the card and the file sizes, and reserves
+storage. The limits are checked inside the same SQL statement that writes the reservation, so
+parallel uploads cannot exceed them together. The cover and the file follow, and each must match
+its announced size. The book appears on other devices only after its file has arrived.
+
+Every user can send 300 requests a day that add or remove files, which is enough to import about 100
+books. The free KV plan allows 1,000 writes a day for the whole site, and this limit keeps one user
+from using them all. Bookmarks are limited to 100 KB for each book, which is about 500 bookmarks.
+
+Deleting an account marks it as closed before any data is removed. A device that is still signed in
+can then no longer upload to it. If the deletion is interrupted, the server finishes it the next
+time the app opens on a device that is still signed in.
+
+Two users who upload the same book get two separate copies. Sharing one copy would save storage,
+but it would let a user find out that someone else has the book.
+
+### 10.3 Local data
+
+Each account has its own IndexedDB database, named after the user id. Books imported without an
+account are in a separate database, which also holds the settings and fonts of the device. The app
+picks the database when it starts, so signing in or out reloads the page. After the first sign-in,
+the library offers to move the earlier books into the account.
+
+Signing out deletes the account's database from the browser. The app first sends the changes that
+are still waiting. If a book, a position, or a bookmark still has not reached the server, the app
+says what would be lost and asks before it signs out.
+
+### 10.4 Merging
+
+- **Progress:** The newest record wins, on the server and in the browser.
+- **Bookmarks:** Opening a book adds the server's bookmarks to the local ones. A bookmark that was
+  deleted while offline can come back this way, but none is lost.
+- **Books:** The library exchanges books in both directions when it opens. A book is uploaded until
+  it has been marked as synced once. After that, a book that is missing on the server was removed on
+  another device. It stays in this browser with the label **Only on this device** and is not
+  uploaded again.
+- **Removals:** A book that is removed while offline is remembered as removed until the server
+  confirms it. Otherwise the next exchange would download it again.
+
+### 10.5 Content security
+
+Book files come from outside, and the session token is in the browser's storage. The sanitizer
+removes scripts from chapters (section 6.3), and `public/_headers` adds a content security policy
+that blocks scripts from any other source as a second layer.
+
+## 11. Testing
 
 Unit (Vitest, jsdom):
 
@@ -603,32 +675,30 @@ Unit (Vitest, jsdom):
 - `layout-model.ts`: estimates, measurement, prefix sums, compensation deltas
   for sections above, containing, and below the viewport, typography rescale.
 - `window-policy.ts`: mount and unmount with hysteresis, `jumpTo`.
-- `opf.ts`, `toc.ts`, `container.ts`: parsed against snippets from both
-  fixtures (EPUB 2 with NCX, EPUB 3 with nav).
+- `opf.ts`, `toc.ts`, `container.ts`: a generated EPUB 2 package with an NCX, a
+  generated EPUB 3 package with a navigation document, and edge-case snippets.
 - `css-filter.ts`: allowlist, selector scoping, dropped at-rules.
 - `process-chapter.ts`: scripts removed, internal links rewritten, external
   links marked, images resolved through a fake session.
 - `store/*` with fake-indexeddb: import, duplicate detection, progress save and
   load, remove cascades.
 
-End-to-end (Playwright, Chromium):
+End-to-end (Playwright, Chromium). The suites use a generated book of 600 chapters:
 
-- Import `fixtures/circle-of-inevitability.epub` and scroll through four
-  chapter boundaries forward and two backward with no section ever showing an
-  empty mounted body in the viewport and no scroll position change greater
-  than the wheel delta between frames.
-- Reload at a mid-chapter position and assert the same first visible sentence.
-- Open a copied URL in a new page and assert the same first visible sentence.
-- Change the font size and family and assert the same first visible sentence.
-- Navigate from the TOC and assert the URL `chapter` parameter.
-- Assert the mounted section count never exceeds the far window after
-  scrolling 40 chapters.
+- Scroll forward and backward across chapter boundaries. No placeholder may fill the
+  viewport, and the number of mounted sections must stay bounded.
+- Reload, open a copied URL, and open the bare book URL. Each must return to the same
+  first visible line, including at a scene break shorter than the saved snippet.
+- Change the font size and family, and resize the window. The first visible line must
+  stay the same.
+- Navigate from the table of contents, search, bookmarks, and browser history.
+- Import the same file twice, remove a book, and open a link to a book that is not in
+  the library.
 
-## 11. Phases
+Accounts and sync (Playwright with the Worker running locally). A small server issues real signed
+tokens in place of Supabase:
 
-1. Scaffold, EPUB parsing, worker, storage, library import, reader with
-   continuous scrolling and windowing, typography variables.
-2. Location model, URL sync, progress persistence, restoration, typography
-   anchor preservation.
-3. Settings panel, themes, TOC, bookmarks, search, fonts, missing-book prompt.
-4. Playwright tests on the fixtures, profiling, polish.
+- Move a library into an account, and continue at the same line on a second device.
+- Check that a second user, in another browser or in the same one, sees none of it.
+- Interrupt an upload and check that it is repeated. Delete an account and check that only its data
+  is gone.

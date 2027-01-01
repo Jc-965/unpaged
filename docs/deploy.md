@@ -1,153 +1,171 @@
-# Deploying a private, synced copy
+# Deploying Unpaged with accounts
 
-This guide describes how the reader is published as a website that only one
-person can open, on a phone and a Mac, with books and reading progress kept
-in sync between them. The code is in a private GitHub repository and the site
-runs on Cloudflare as a Worker with static assets, behind Cloudflare Access,
-with Workers KV as storage. Everything fits inside the free tiers.
+Unpaged works on its own as a static site. This guide sets up the optional sync API, so that
+people can sign in with Google and use the same books, progress, and bookmarks on all their
+devices.
 
-## 1. How the pieces fit
+The setup uses three services. All of them have a free plan.
 
-```
-Phone or Mac browser
-        │  https://reader.example.workers.dev
-        ▼
-Cloudflare Access          Asks who you are, refuses everyone else,
-        │                  and sets a signed cookie for the session.
-        ▼
-Cloudflare Worker          wrangler.jsonc: worker/index.ts plus dist/ as
-        │                  static assets. Built and deployed from GitHub
-        │                  on every push to main (Workers Builds).
-        ├─ /api/*          functions/api/_lib/router.ts verifies the Access
-        │                  cookie's signature, then reads and writes storage.
-        └─ everything else dist/, with index.html for /read/* paths.
-        │
-        ├─ Workers KV      Namespace reader-books, bound as BOOKS. Holds each
-        │                  EPUB, its metadata, and its cover.
-        └─ D1              Database reader, bound as DB. Holds reading
-                           progress and bookmarks. Reading settings stay
-                           per device and are never uploaded.
+| Service | Purpose |
+|---|---|
+| Cloudflare Workers | Serves the app and the sync API |
+| Cloudflare KV and D1 | KV stores book files. D1 stores library cards, progress, and bookmarks |
+| Supabase Auth | Handles the sign-in with Google and keeps the user accounts |
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant S as Supabase Auth
+    participant W as Worker
+    participant D as KV and D1
+    B->>S: Sign in with Google
+    S-->>B: Signed access token
+    B->>W: Request with the token
+    W->>S: Load the public signing keys (cached)
+    W->>W: Verify the token and read the user id
+    W->>D: Read or write that user's data only
+    D-->>B: Books, progress, bookmarks
 ```
 
-The app works without the API (it then says "stored in this browser only").
-When the API answers, imports upload the book, progress is pushed as soon as
-the chapter changes, otherwise at most every 20 seconds, and immediately when
-the page hides or the reader returns to the library. Opening the library, or
-bringing a tab back to the foreground, pulls progress made elsewhere; a reader
-left open on one device offers to continue where the other device stopped. A
-book imported on the Mac appears on the phone and downloads when first opened.
+## 1. Create the storage
 
-Progress sits in D1 rather than KV on purpose: KV reads can lag a write by up
-to a minute, D1 reads see the latest write at once.
-
-## 2. The private GitHub repository
-
-The code is at https://github.com/Jc-965/reader, visibility private. Only the
-code is there: the EPUB files in `fixtures/` and everything stored in the
-browser stay off GitHub. Every push to `main` builds and deploys the Worker.
+Fork or copy this repository. From the project folder, sign in to Cloudflare, and create the KV
+namespace and the database:
 
 ```
-git add -A
-git commit -m "Describe the change"
-git push
+pnpm install
+pnpm cf:login
+pnpm wrangler kv namespace create unpaged-books
+pnpm wrangler d1 create unpaged
 ```
 
-## 3. The Worker
+Each `create` command prints an id. Put the two ids in `wrangler.jsonc`, and keep the binding
+names `BOOKS` and `DB`. The Worker creates its database tables on first use.
 
-Workers & Pages, then `reader`. The Settings tab holds the Git connection:
+## 2. Deploy the Worker
+
+```
+pnpm run deploy
+```
+
+The app is now available at `https://unpaged.<your-subdomain>.workers.dev`. Until sign-in is
+configured, it stores books in the browser and shows **sync unavailable**.
+
+## 3. Set up the sign-in
+
+1. Create a [Supabase](https://supabase.com) project.
+2. In the Supabase dashboard, open **Authentication > URL Configuration**. Set the **Site URL**
+   to your app's address and add the same address, ending with `/`, to the **Redirect URLs**.
+3. In the [Google Auth Platform](https://console.cloud.google.com/auth/overview), enter the app
+   name and a support email, and choose **External** as the audience.
+4. Under **Clients**, create an OAuth client of the type **Web application**. Add your app's
+   address to the authorized JavaScript origins, and
+   `https://<project-id>.supabase.co/auth/v1/callback` to the authorized redirect URIs.
+5. In Supabase, open **Authentication > Sign In / Providers > Google**, turn it on, and enter the
+   client ID and client secret from Google.
+6. Publish the app under **Audience** in the Google Auth Platform. Before that, only the test
+   users you list there can sign in.
+
+The Worker verifies tokens with the project's public keys. If your project still uses the older
+JWT secret, open **Settings > JWT Keys** in Supabase and switch to an asymmetric signing key.
+
+## 4. Configure the Worker
+
+In the Worker's **Settings**, add these under **Variables and Secrets**:
+
+| Name | Value | Type |
+|---|---|---|
+| `SUPABASE_URL` | `https://<project-id>.supabase.co` | Text |
+| `SUPABASE_PUBLISHABLE_KEY` | The publishable key, which starts with `sb_publishable_` | Text |
+| `SUPABASE_SECRET_KEY` | A secret key, which starts with `sb_secret_`. The Worker uses it only to delete accounts | Secret |
+| `CONTACT_EMAIL` | The address shown in the privacy policy and the terms | Text |
+| `USER_STORAGE_MB` | Storage for each person. The default is 200 | Text, optional |
+| `TOTAL_STORAGE_MB` | Storage for everyone together. The default is 900 | Text, optional |
+
+Sync stays off until the first four are set. `keep_vars` in `wrangler.jsonc` keeps them when you
+deploy again, so they don't need to be in the repository.
+
+If your Supabase project uses its own domain, add that domain to `connect-src` in
+`public/_headers`.
+
+## 5. Check that it works
+
+1. Open the app and choose **Sign in**. After you return from Google, the library shows **synced
+   as** followed by your email address.
+2. Import a book and read a few pages.
+3. Sign in on a second device. The book appears with the same progress and downloads when you
+   open it.
+4. Sign in with a different Google account. Its library is empty.
+
+## Before you invite other people
+
+You will be storing other people's email addresses and books, so review these points first:
+
+- **Policies:** The app includes a privacy policy and terms in `src/ui/LegalPage.tsx`. They
+  describe what the code stores, but they are a starting point and not legal advice. Adapt them to
+  your situation.
+- **Copyright:** People can upload books that they don't have the right to share. Nobody else can
+  open them, but you should respond to reports. In the United States, the safe harbor for hosting
+  providers requires a [registered agent](https://www.copyright.gov/dmca-directory/).
+- **Limits:** Choose storage limits that fit your plan. When the total is reached, new books stay
+  on the device that imported them, and everything else keeps syncing.
+
+## How sync behaves
+
+| Event | What happens |
+|---|---|
+| Someone signs in | The app switches to that account's library and offers to add books that were imported before |
+| A book is imported | The file, its cover, and its card are uploaded. If that fails, the card says **Only on this device** and the upload is tried again later |
+| The chapter changes | Progress is sent immediately |
+| Reading within a chapter | Progress is sent at most every 20 seconds |
+| The page is hidden, or the reader returns to the library | Progress is sent immediately |
+| Two devices have different positions | The more recent one is kept |
+| A book is removed | It is deleted from that device and from the server. Other devices keep their copy, marked **Only on this device**, until it is removed there |
+| Someone signs out | The account's library is removed from that browser and stays on the server |
+| An account is deleted | All its data and its sign-in record are deleted |
+
+Reading settings stay on each device, because a phone and a computer usually need different text
+sizes.
+
+## Limits
+
+These limits of the free plans matter most. Check the current values for
+[Workers](https://developers.cloudflare.com/workers/platform/limits/),
+[KV](https://developers.cloudflare.com/kv/platform/limits/),
+[D1](https://developers.cloudflare.com/d1/platform/limits/), and
+[Supabase](https://supabase.com/docs/guides/platform/billing-on-supabase).
+
+| Resource | Free plan | In practice |
+|---|---|---|
+| KV storage | 1 GB | About 150 novels of 6 MB for all users together |
+| KV value size | 25 MB | A larger book stays on the device that imported it |
+| KV writes | 1,000 per day | Each imported book needs up to three. The app allows each person 300 requests a day that add or remove books |
+| KV deletions | 1,000 per day | Each removed book needs three, and deleting an account needs up to three for each of its books |
+| D1 rows written | 100,000 per day | Progress is sent at most three times a minute within a chapter |
+| Supabase projects | Paused after 7 days with little activity | People who are signed in need a working project to renew their session every hour |
+
+For more storage, move the files from KV to an R2 bucket. Only the `BOOKS` calls in
+`functions/api/_lib/router.ts` need to change.
+
+## Deploying from GitHub
+
+Cloudflare Workers Builds can deploy every push to `main`. Connect the repository in the Worker's
+**Settings** and use these values:
 
 | Field | Value |
 |---|---|
-| Git repository | `Jc-965/reader`, production branch `main` |
 | Build command | `pnpm run build` |
 | Deploy command | `npx wrangler deploy` |
 | Root directory | `/` |
 
-`wrangler.jsonc` in the repository is the source of truth for the Worker:
-the entry file, the assets directory, the KV binding, and the three Access
-variables. The dashboard shows bindings and variables as read-only for a
-Worker deployed this way, so edit the file and push.
-
-## 4. Cloudflare Access
-
-The Worker's Access tab shows "Worker Access: All traffic" with "Require
-login on every URL: production and previews". The linked Access application
-is managed under Zero Trust, Access controls, Applications. Its policy must
-include only you. The reliable rule is Include, Emails, your address. The
-automatic "Cloudflare account members" rule also resolves to you alone as
-long as nobody else is invited to the Cloudflare account.
-
-The Access tab also shows the two values the API checks on every request:
-
-| Value | Where it goes |
-|---|---|
-| AUD tag | `ACCESS_AUD` in `wrangler.jsonc` |
-| JWKS address `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` | the `<team>` part is `ACCESS_TEAM_DOMAIN` |
-
-`ALLOWED_EMAIL` is the address the policy allows. The API refuses every
-request until the first two are set, and it verifies the Access cookie's
-signature against the team's published keys, so even a loosened Access
-policy cannot expose the library to anyone the Worker does not recognise.
-
-Access sessions last 24 hours by default. The application's settings allow
-up to one month, which keeps the phone from asking for a code every day.
-
-## 5. Storage
-
-Workers & Pages, then KV: the namespace `reader-books` is bound as `BOOKS`.
-Workers & Pages, then D1: the database `reader` is bound as `DB`. Both
-bindings are in `wrangler.jsonc`. The Worker creates its two tables
-(`progress`, `bookmarks`) on first use, so no migration step exists.
-
-## 6. Check it
-
-Open the site on the Mac and sign in. The library header should read "synced
-as you@example.com". Import a book and read a few pages. Open the same
-address on the phone, sign in, and the book card appears with the same
-progress. Tap "Continue reading", wait for the one-time download, and the
-same line is on screen. On the phone, use Share, then Add to Home Screen, to
-get a standalone app icon.
-
-## 7. Limits and costs
-
-| Resource | Free allowance | What it means here |
-|---|---|---|
-| KV storage | 1 GB | roughly 150 novels of 6 MB |
-| KV value size | 25 MB | a book above this stays on the device that imported it, with a notice |
-| KV writes | 1,000 per day | only imports and removals write to KV |
-| KV reads | 100,000 per day | far beyond personal use |
-| D1 rows written | 100,000 per day | progress pushes, at most three a minute while reading |
-| D1 rows read | 5 million per day | far beyond personal use |
-| Worker requests | 100,000 per day | far beyond personal use |
-| Access | 50 users | one is used |
-
-If the library outgrows KV, the file routes in `functions/api/_lib/router.ts`
-can move the `file:` and `cover:` keys to an R2 bucket without changing the
-client. Without a `DB` binding the API falls back to keeping progress in KV.
-
-## 8. Deploying from the Mac instead of from GitHub
+## Running it locally
 
 ```
-pnpm cf:login
-pnpm deploy
+pnpm dev:sync
 ```
 
-`pnpm deploy` builds and runs `wrangler deploy` with the same configuration
-file, so the result is identical to a Git build.
+This serves the app and the API at http://localhost:8788 with local storage and two made-up users,
+Ada and Ben. A small server stands in for Supabase, so you don't need any account.
 
-## 9. Running the Worker locally
-
-```
-pnpm cf:dev
-```
-
-This builds the app and serves it with the Worker at http://localhost:8788
-against a local KV emulation, with `DEV_BYPASS=true` so no Access login is
-needed. The ordinary `pnpm dev` server has no API and runs in local-only
-mode.
-
-## 10. Cloudflare Pages
-
-`functions/api/[[path]].ts` makes the same API available as Pages Functions,
-for anyone who prefers a Pages project. The Worker is what this deployment
-uses.
+`functions/api/[[path]].ts` exposes the same API as Cloudflare Pages Functions, in case you prefer
+a Pages project.
